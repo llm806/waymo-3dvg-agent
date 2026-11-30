@@ -66,6 +66,46 @@ def verified_native_objects(reader, packet):
     return by_id
 
 
+def display_label_components(packet, *, require_projection=False):
+    # The preview cache tracks the same label sources this reader validates.
+    components = ('lidar_box', 'camera_box', 'camera_to_lidar_box_association')
+    if (
+        require_projection
+        or packet.task.get('image_identity_policy') == 'official-projection-v1'
+        or 'projected_lidar_box' in packet.provenance.get('components', {})
+    ):
+        components += ('projected_lidar_box',)
+    return components
+
+
+def read_display_labels(reader, packet, scene, arrays, *, require_projection=False):
+    """Read one frame's verified native labels and recheck saved target links."""
+    sources = packet.provenance.get('components', {})
+    components = display_label_components(packet, require_projection=require_projection)
+    for name in components:
+        expected = sources.get(name)
+        if not expected:
+            raise ValueError('样本缺少原生真值框来源记录：' + name)
+        if name == 'lidar_box':
+            continue  # verified_native_objects binds both the source and every 3D box.
+        actual = reader.provenance(name, packet.context)
+        if (actual['file'], actual['sha256']) != (expected['file'], expected['sha256']):
+            raise ValueError('原生真值框来源已变化：' + name)
+    objects = verified_native_objects(reader, packet)
+    frame = {'timestamp': packet.frame_timestamp_micros}
+    rows = reader.rows('camera_box', packet.context, **frame)
+    associations = reader.rows('camera_to_lidar_box_association', packet.context, **frame)
+    projections = (
+        reader.rows('projected_lidar_box', packet.context, **frame)
+        if 'projected_lidar_box' in components else []
+    )
+    boxes = associate_camera_boxes(rows, associations, packet.target_object_id, packet.target.category)
+    boxes = apply_recorded_point_links(
+        boxes, packet, scene=scene, arrays=arrays, objects=list(objects.values()), projections=projections
+    )
+    return objects, boxes, projections
+
+
 def apply_recorded_point_links(boxes, packet, *, scene, arrays, objects, projections=None):
     """Recompute point links before display; a saved support count is not proof."""
     import math
@@ -189,9 +229,7 @@ def point_supported_native_boxes(boxes, objects, arrays, target_id):
             compatible_points = sum(count for index, count in counts.items()
                 if objects[index].category in {box['category'], 'unknown'})
 
-            # Rectangular RGB labels overlap even when the physical cars do not.
-            # Test the part unique to this label too; pixels inside another
-            # same-class label cannot establish which rectangle owns the unit.
+            # Shared pixels cannot distinguish overlapping labels of compatible categories.
             exclusive = np.ones(len(inside), dtype=bool)
             for other in group:
                 if other is box or other['category'] not in {box['category'], 'unknown'}:
@@ -204,10 +242,7 @@ def point_supported_native_boxes(boxes, objects, arrays, target_id):
                 if objects[index].category in {box['category'], 'unknown'})
 
             def only_boundary_slivers(target_index):
-                # A foreground car can contribute a narrow edge strip inside
-                # another car's native RGB rectangle. Its partial overlap is
-                # not a second full-label identity. Unknown objects, substantial
-                # rival coverage or pixels away from the boundary block this.
+                # Ignore only narrow edge overlap from known rivals.
                 for other, count in counts.items():
                     if other == target_index or objects[other].category not in {box['category'], 'unknown'}:
                         continue
@@ -241,16 +276,10 @@ def point_supported_native_boxes(boxes, objects, arrays, target_id):
                 full_region_support = (count / total >= .9
                     and np.all(span >= .8*np.array([x2-x1, y2-y1]))
                     and (exclusive_support or only_boundary_slivers(index)))
-                # An occluded unit need not fill 80% of its camera rectangle.
-                # Its exposed pixels can independently establish the link:
-                # >=20 uncontested owned pixels, >=90% exclusive purity,
-                # >=80% of all its camera returns and the same span/area guards
-                # above. Ambiguous labels/unknown native owners still block it.
+                # An occluded unit can be identified by the exposed pixels exclusive to this label.
                 if count / compatible_points >= .9 or exclusive_support or full_region_support:
                     proposals.append((box_index, index, count))
-            # Some machines have separate native boxes for boom and chassis,
-            # while their camera annotation covers the whole assembly. Preserve
-            # ALL native units; this is a set-valued coverage link, not an ID merge.
+            # One image box can cover multiple native units, such as a boom and chassis.
             if len(members) >= 2 and sum(n for _, n in members) / compatible_points >= .9:
                 unit_groups.append((box_index, members))
         object_counts = Counter(index for _, index, _ in proposals)

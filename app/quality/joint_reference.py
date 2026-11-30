@@ -383,8 +383,7 @@ def feedback_requirements(task):
     required_distance = distance
     required_motion, required_ego, required_spatial = motion, ego, spatial
     if task.get('feedback_acceptance_policy') in {SUGGESTIONS_POLICY, CONCISION_POLICY, ACCEPTANCE_POLICY, NATURAL_CONCISION_POLICY}:
-        # Suggestions and examples rank supported plans, not mandatory facts.
-        # An explicit MUST starts a new requirement even after an example.
+        # Examples rank supported plans. An explicit requirement can end an example.
         required_clauses = []
         example = False
         parts = re.split(r'(比如|例如|举例|for example|\be\.g\.|[，,。.!！;；\n])', text, flags=re.I)
@@ -928,8 +927,7 @@ def native_writing_plan(packet,observations,attempts):
         appearance_requests=feedback_target_appearance(packet.task)
         match_feedback = match_feedback or any(any(a.kind==r['kind'] and (r['value'] is None or a.value==r['value'])
             for a in attributes) for r in appearance_requests)
-        # Feedback ranks existing TRUE evidence only, never creates evidence or
-        # removes unknown competitors. Complete proofs still come first.
+        # Feedback ranks supported cues within a proof tier. Keep unknown competitors.
         mentions=max((sum(bool(re.search(r'\b'+re.escape(a['value'])+r'\b',ranking_feedback,re.IGNORECASE))
             for a in json.loads(p.value).get('attributes',[])) for p in joints
             if relation_key(json.loads(p.value)) in preferred),default=0)
@@ -947,9 +945,7 @@ def native_writing_plan(packet,observations,attempts):
             salient=landmark_attributes(packet.target.category,observations.get(packet.target_object_id,{}))
             salient=[a for a in salient if a.kind not in disputed and a in attrs]
             missing=sum(a not in attributes for a in salient)
-            # Prefer a recognizable subject and a short, actually observed
-            # landmark descriptor ONLY among equally complete proofs. Never
-            # add a landmark just for detail, or invent missing attributes.
+            # Among equally complete proofs, prefer recognizable observed descriptors.
             landmark_detail=sum(min(2,len(json.loads(p.value).get('attributes',[]))) for p in joints)
             recognition=(missing,bool(joints),*landmark_salience(packet,joints),-landmark_detail)
         # After explicit ambiguity feedback, narrowing the complete candidate
@@ -1087,8 +1083,7 @@ def writer_messages(packet, plan, previous, observations):
         payload['feedback_limitations'] = 'Optional suggestions/examples may be unused when unsupported. Never copy example attributes or motion as facts. Use the selected verified plan; unmet suggestions are reported separately.'
         content[0]={'type':'text','text':json.dumps(payload,ensure_ascii=False)}
     if packet.task.get('feedback_acceptance_policy') == NATURAL_CONCISION_POLICY:
-        # Perception is already recorded separately. The writer renders the
-        # selected bundle; another look at pixels invites unselected claims.
+        # The observation stage owns visual evidence. Give the writer only the selected facts.
         from app.quality.description_search import CAMERA_VIEWS
         camera = next((v.camera_name for v in packet.views if v.camera_label == packet.source_view), None)
         payload.pop('source_target_region', None)

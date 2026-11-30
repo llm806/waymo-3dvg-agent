@@ -29,41 +29,65 @@ type Inspection = { status: string; checked_at: string; independent_alignment_ve
   all_cameras: { view_axes?: CameraView | null; projected_boxes?: {object_id:string; category:string; xyxy:number[]}[]; camera_name: number; width: number; height: number; image: string;
     native_boxes: { camera_object_id: string; category: string; xyxy: number[]; selected_target: boolean; association_status: string; laser_object_ids?: string[] }[] }[] }
 
-function AlignmentInspection({ packetId, sourcesOnly = false, embedded = false, preferredObjectId, preferredSourceView, liveTarget }: { packetId: string; preferredObjectId?: string; preferredSourceView?: string | null; sourcesOnly?: boolean; embedded?: boolean; liveTarget?: { context: string; timestamp: number | null; object_id: string } }) {
+const previewUrl = (packetId: string) => '/api/evidence/' + packetId + '/inspection?preview_only=true'
+
+function AlignmentInspection(
+  { packetId, sourcesOnly = false, embedded = false, preferredObjectId, preferredSourceView, liveTarget, nextPacketId }:
+  { packetId: string; preferredObjectId?: string; preferredSourceView?: string | null; sourcesOnly?: boolean; embedded?: boolean; liveTarget?: { context: string; timestamp: number | null; object_id: string }; nextPacketId?: string | null },
+) {
   useLocale()
 
   const live = !!liveTarget
   const [data, setData] = useState<Inspection | null>(null)
   const [error, setError] = useState<{ packetId: string; message: string } | null>(null)
+  const [requestVersion, setRequestVersion] = useState(0)
   const [imageStatus, setImageStatus] = useState<{ image: string; loaded: boolean } | null>(null)
   const [points, setPoints] = useState(false)
   const [nativeBoxes, setNativeBoxes] = useState(true)
   const [projection, setProjection] = useState(false)
   const [camera, setCamera] = useState(0)
-  const [objectSelection,setObjectSelection] = useState({ id:'', preferred:preferredObjectId })
-  const objectId = objectSelection.preferred===preferredObjectId?objectSelection.id:preferredObjectId
-  const setObjectId = (id:string) => setObjectSelection({id,preferred:preferredObjectId})
-  const [related,setRelated] = useState<{packet_id:string;object_id:string}[]>([])
+  const [objectSelection, setObjectSelection] = useState({ id: '', preferred: preferredObjectId })
+  const objectId = objectSelection.preferred === preferredObjectId ? objectSelection.id : preferredObjectId
+  const setObjectId = (id: string) => setObjectSelection({ id, preferred: preferredObjectId })
+  const [related, setRelated] = useState<{ packet_id: string; object_id: string }[]>([])
+
   useEffect(() => {
     const controller = new AbortController()
     void (async () => {
       try {
-        const r = await fetch('/api/evidence/' + packetId + '/inspection', { signal: controller.signal })
+        const r = await fetch(live ? previewUrl(packetId) : '/api/evidence/' + packetId + '/inspection', { signal: controller.signal })
         const value = await readJson(r) as Inspection
         if (value.packet_id !== packetId) throw new Error(t("图像与点云返回了不同样本"))
         if (!controller.signal.aborted) {
           setData(value); setError(null)
           if (!live) {
-            const index = await readJson(await fetch('/api/evidence',{signal:controller.signal}))
-            if(!controller.signal.aborted) setRelated(index.packets.filter((p:{context:string;timestamp:number})=>p.context===value.context&&p.timestamp===value.frame_timestamp_micros))
+            const index = await readJson(await fetch('/api/evidence', { signal: controller.signal }))
+            if (!controller.signal.aborted) setRelated(index.packets.filter((p: { context: string; timestamp: number }) =>
+              p.context === value.context && p.timestamp === value.frame_timestamp_micros))
           }
         }
       } catch (e) { if (!controller.signal.aborted) setError({ packetId, message: e instanceof Error ? e.message : t("读取失败") }) }
     })()
     return () => controller.abort()
-  }, [packetId, live])
-  if (error?.packetId === packetId) return <p className="error" role="alert">{serviceText(error.message)}</p>
-  if (!data || data.packet_id !== packetId) return <p role="status">{t("校验场景文件与数据关联，读取官方像素投影…")}</p>
+  }, [packetId, live, requestVersion])
+
+  const imageReady = imageStatus?.loaded === true
+  const loadedPacketId = data?.packet_id
+  useEffect(() => {
+    // Give the current image priority over the neighboring preview.
+    if (!nextPacketId || loadedPacketId !== packetId || !imageReady) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      void fetch(previewUrl(nextPacketId), { signal: controller.signal, priority: 'low' })
+        .then(response => response.ok ? response.arrayBuffer() : undefined).catch(() => {})
+    }, 250)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [nextPacketId, loadedPacketId, packetId, imageReady])
+  if (error?.packetId === packetId) return <div className="results-error error" role="alert"><span>{serviceText(error.message)}</span><button type="button" onClick={() => { setError(null); setRequestVersion(v => v + 1) }}>{t("重新加载场景")}</button></div>
+  if (!data || data.packet_id !== packetId) return live ? <div className="scene-comparison" role="status">
+    <div className="scene-image-frame"><span className="scene-image-message">{t("校验并读取点云与图像预览…")}</span></div>
+    <div className="scene-image-frame" aria-hidden="true" />
+  </div> : <p role="status">{t("校验场景文件与数据关联，读取官方像素投影…")}</p>
   if (liveTarget && (data.context !== liveTarget.context || data.frame_timestamp_micros !== liveTarget.timestamp || data.target_object_id !== liveTarget.object_id)) return <p className="error" role="alert">{t("当前画面与正在处理的物体或帧不一致，已停止展示。")}</p>
   if (liveTarget && (!data.integrity_verified || !data.identity_verified)) return <p className="error" role="alert">{t("当前场景的数据或物体身份校验未通过，已停止展示。")}</p>
   if (sourcesOnly) return <><h3>{t("场景点云转换源文件")}</h3><div className="table-wrap source-files"><table><thead><tr><th>{t("组件")}</th><th>{t("具体文件")}</th><th>{t("文件校验详情")}</th></tr></thead><tbody>{Object.entries(data.sources).map(([key, source]) => <tr key={key}><td>{key}</td><td><code>{source.file}</code></td><td><code>{source.sha256}</code></td></tr>)}</tbody></table></div><details><summary>{t("五个传感器与双回波点数")}</summary><pre>{JSON.stringify(data.sensor_returns, null, 2)}</pre></details></>
@@ -83,7 +107,7 @@ function AlignmentInspection({ packetId, sourcesOnly = false, embedded = false, 
       && b.laser_object_ids?.length === 1 && b.laser_object_ids[0] === inspected.object_id : b.selected_target }))
   const linkedTarget = displayedBoxes.some(b => b.selected_target)
   const inspectingTarget = !inspected || inspected.object_id===data.target_object_id
-  // A different inspected object must not retain the annotation target's points or box highlight.
+  // The highlighted points belong only to the annotation target.
   const preview = inspectingTarget ? data.preview : { ...data.preview,
     points: [...data.preview.points, ...data.preview.target_points], target_points: [],
     target_corners: data.preview.candidate_boxes.find(b => b.object_id === inspected.object_id)?.corners ?? [] }
@@ -150,10 +174,9 @@ function AlignmentInspection({ packetId, sourcesOnly = false, embedded = false, 
   </section>
 }
 
-// Polls replace item objects even when their scene identity is unchanged.
-// Compare the complete set of props used by this viewer, including presence
-// of liveTarget. Its own camera/layer state still renders normally.
-export default memo(AlignmentInspection, (a,b) => a.packetId === b.packetId
+// Compare scene identity by value because polling creates new item objects.
+export default memo(AlignmentInspection, (a, b) => a.packetId === b.packetId
+  && a.nextPacketId === b.nextPacketId
   && a.sourcesOnly === b.sourcesOnly && a.embedded === b.embedded
   && a.preferredObjectId === b.preferredObjectId && a.preferredSourceView === b.preferredSourceView
   && !!a.liveTarget === !!b.liveTarget && a.liveTarget?.context === b.liveTarget?.context

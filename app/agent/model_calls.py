@@ -459,10 +459,8 @@ class QwenCalls:
                         line = chunk.model_dump_json() + "\n"
                         log.write(line)
                         pending_chars += len(line)
-                        # Keep every raw chunk, but coalesce costly Windows
-                        # flushes. Context exit also flushes the final tail on
-                        # completion or an exception. A killed process still
-                        # leaves a running request that must never be replayed.
+                        # Persist raw chunks with batched flushes. An interrupted request
+                        # still has an unknown outcome and must never be replayed.
                         if (now - last_flush >= STREAM_LOG_FLUSH_SECONDS
                                 or pending_chars >= STREAM_LOG_FLUSH_CHARS
                                 or chunk.usage or any(c.finish_reason for c in chunk.choices)):
@@ -533,8 +531,7 @@ class QwenCalls:
             record.update(status="connection_failed", error_type=type(exc).__name__,
                           **connection_diagnostic(exc, bool(record.get("response_id"))))
         except Exception as exc:
-            # Stream read/write failures can be raised directly by the underlying
-            # HTTPX transport. They have an unknown outcome and must not be replayed.
+            # A direct transport failure during streaming also leaves the outcome unknown.
             if not any(c.__module__.startswith("httpx") for c in type(exc).__mro__):
                 raise
             record.update(status="connection_failed", error_type=type(exc).__name__,

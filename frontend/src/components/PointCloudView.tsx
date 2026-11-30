@@ -1,5 +1,5 @@
 import { localeTag, t, useLocale } from '../shared/locale.ts'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { HelpHint } from './Help'
 import { cameraPixel } from './cameraView'
 import type { CameraView } from './cameraView'
@@ -42,17 +42,20 @@ export default function PointCloudView({ preview, cameraView, cameraObjectIds, c
   const [boxes, setBoxes] = useState(true)
   // Derive the view selection from the actual camera angle, including manual rotation.
   const topView = !cameraMode && Math.abs(pitch - Math.PI / 2) < 1e-6
+  const { focusedCorners, origin, radius } = useMemo(() => {
+    const focusedCorners = preview.candidate_boxes.find(b => b.object_id === selectedObjectId)?.corners ?? preview.target_corners
+    const focused = focus && focusedCorners.length === 8
+    const origin = focused ? [0, 1, 2].map(i => focusedCorners.reduce((s, p) => s + p[i], 0) / 8) : [0, 0, 0]
+    const fitPoints = focused ? focusedCorners : [...preview.points, ...preview.target_corners, ...preview.candidate_boxes.flatMap(b => b.corners)]
+    const radius = fitPoints.reduce((r, p) => Math.max(r, Math.hypot(p[0]-origin[0], p[1]-origin[1], p[2]-origin[2])), focus ? 1.5 : 10)
+    return { focusedCorners, origin, radius }
+  }, [preview, selectedObjectId, focus])
 
   useEffect(() => {
     const ctx = canvas.current?.getContext('2d')
     if (!ctx) return
     const { width, height } = ctx.canvas
     ctx.clearRect(0, 0, width, height)
-    const focusedCorners = preview.candidate_boxes.find(b => b.object_id === selectedObjectId)?.corners ?? preview.target_corners
-    const origin = focus && focusedCorners.length === 8 ? [0, 1, 2].map(i => focusedCorners.reduce((s, p) => s + p[i], 0) / 8) : [0, 0, 0]
-    // Fit real 3D geometry to the viewport; zoom is relative to this fit.
-    const fitPoints = focus && focusedCorners.length === 8 ? focusedCorners : [...preview.points, ...preview.target_corners, ...preview.candidate_boxes.flatMap(b => b.corners)]
-    const radius = fitPoints.reduce((r, p) => Math.max(r, Math.hypot(...p.map((v, i) => v - origin[i]))), focus ? 1.5 : 10)
     const scale = Math.min(width, height) * .42 / radius * zoom
     const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch)
     const cameraCorners = cameraMode && cameraView && focus ? focusedCorners.map(p => cameraPixel(p, cameraView)).filter((p): p is number[] => p !== null) : []
@@ -80,16 +83,19 @@ export default function PointCloudView({ preview, cameraView, cameraObjectIds, c
     }
     const drawBox = (corners: Vector[], color: string) => {
       if (corners.length !== 8) return
+      const projected = corners.map(project)
       ctx.strokeStyle = color; ctx.lineWidth = color === colors.target ? 2.6 : 1.2
+      ctx.beginPath()
       for (let i = 0; i < 8; i++) for (const bit of [1, 2, 4]) {
         const j = i ^ bit; if (j < i) continue
-        const a = project(corners[i]), b = project(corners[j])
-        if (![...a, ...b].every(Number.isFinite)) continue
-        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke()
+        const a = projected[i], b = projected[j]
+        if (!a.every(Number.isFinite) || !b.every(Number.isFinite)) continue
+        ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1])
       }
+      ctx.stroke()
     }
     const visibleBoxes = cameraMode && cameraObjectIds ? preview.candidate_boxes.filter(b=>cameraObjectIds.includes(b.object_id)) : preview.candidate_boxes
-    hitBoxes.current = boxes ? visibleBoxes.map(box => ({ id: box.object_id, points: box.corners.map(project) })).filter(b => b.points.every(p => p.every(Number.isFinite))) : []
+    hitBoxes.current = boxes && onSelectObject ? visibleBoxes.map(box => ({ id: box.object_id, points: box.corners.map(project) })).filter(b => b.points.every(p => p.every(Number.isFinite))) : []
     if (boxes) for (const box of visibleBoxes) {
       const index = preview.candidate_boxes.findIndex(b => b.object_id === box.object_id)
       drawBox(box.corners, highlightTarget && box.object_id === selectedObjectId ? colors.target : colors.candidate)
@@ -124,7 +130,7 @@ export default function PointCloudView({ preview, cameraView, cameraObjectIds, c
       ctx.beginPath(); ctx.moveTo(start[0], start[1]); ctx.lineTo(end[0], end[1]); ctx.stroke()
       ctx.font = '14px sans-serif'; ctx.fillText(text, end[0] + 6, end[1])
     }
-  }, [preview, cameraView, cameraObjectIds, cameraMode, yaw, pitch, zoom, focus, boxes, cameraOverlay, selectedObjectId, blind, simple, highlightTarget, locale, canvasHeight])
+  }, [preview, cameraView, cameraObjectIds, cameraMode, yaw, pitch, zoom, focus, boxes, cameraOverlay, selectedObjectId, blind, simple, highlightTarget, locale, canvasHeight, focusedCorners, origin, radius, onSelectObject])
 
   return <section className={simple ? "point-view point-view-simple" : "point-view"} aria-label={blind ? t("三维点云与匿名候选框") : highlightTarget ? t("三维点云与目标框") : t("三维点云与场景真值框")}>
     <p className="sr-only" role="status">{t("当前视图：")}{focus ? t("聚焦目标") : t("完整场景")} · {cameraMode ? t("相机视角") : topView ? t("俯视") : t("三维视角")}{t("。显示范围与观察视角可分别选择。")}</p>

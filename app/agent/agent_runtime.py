@@ -30,8 +30,7 @@ def source_evidence(packet):
 
 
 def source_attempts(packet, attempts):
-    # A failed sentence on OLD pixels is not a rejection on newly acquired
-    # evidence. Keep all drafts/calls in history and in the global limits.
+    # Scope failed drafts to their source. The full history still counts against the budget.
     from app.agent.scene_grounding import SOURCE_RETRY_POLICY,NATIVE_OWNER_RETRY_POLICY
     if packet.task.get('scene_source_retry_policy') not in {SOURCE_RETRY_POLICY,NATIVE_OWNER_RETRY_POLICY}:
         return list(attempts)
@@ -73,7 +72,6 @@ def decision_context(packet: EvidencePacket, state: dict) -> tuple[dict, dict | 
         and packet.provenance.get('appearance_candidates') and 'candidate_appearance' not in state))
     if not state["relations_acquired"]:
         updated, result = expand_relations(packet)
-        # No costly/model tool is offered without a concrete useful outcome.
         if result["eliminated_candidates"] > 0:
             expansion = {"packet": updated, "result": result}
             tools.append({"action": "expand_relations", "problem": "unresolved competitors",
@@ -83,8 +81,7 @@ def decision_context(packet: EvidencePacket, state: dict) -> tuple[dict, dict | 
         observations = effective_observations(packet, state.get('candidate_appearance'))
         if state.get('resolved_target_observation'):
             observations[packet.target_object_id] = state['resolved_target_observation']
-        # Generation normally costs one call; preserve a simple fallback only
-        # when the remaining budget can pay for both blind checks but no writer.
+        # Local wording can save the writer call. Both blind checks still need quota.
         available = state['model_call_budget'] - state['model_calls_used']
         local_generation = available < 3 + observation_cost and render_verified_plan(packet, observations) is not None
         if available < 3 + observation_cost and not local_generation:
@@ -109,7 +106,7 @@ def decision_context(packet: EvidencePacket, state: dict) -> tuple[dict, dict | 
         and packet.task.get('execution_policy') == 'evidence-fast-v1' else 1) <= available_calls]
     tools.append({"action": "abstain", "problem": "evidence or budget insufficient", "model_calls": 0})
     previous = state["attempts"][-1].get("verification", {}) if state["attempts"] else {}
-    # Canonical state projection, not an ever-growing conversation or lossy LLM summary.
+    # Rebuild the tool menu from the checkpoint so it can be reproduced on resume.
     return {"task": packet.task, "target_category": packet.target.category,
             "remaining_candidate_count": len(packet.contrast.remaining_object_ids),
             "all_candidate_count": len(packet.candidates), "safe_unique_plan": packet.contrast.status == 'unique_in_gt_candidates',
@@ -163,6 +160,161 @@ def initial_run(packet: EvidencePacket, calls, max_repairs: int, max_model_calls
                "current_packet": packet.model_dump(mode="json"), "auto_published": False, "tool_results": []}
 
 
+def _model_invoker(
+    state, calls, folder, max_model_calls, *, save, heartbeat, check_control, performance, model_slots
+):
+    """Run a reserved model request and persist retry decisions before sending again."""
+
+    def reserve(kind, messages, schema):
+        connection_retry = state.get("pending_connection_retry")
+        if connection_retry is not None and state["inflight"] is None:
+            if connection_retry["kind"] != kind:
+                raise RuntimeError("Connection retry does not match durable phase")
+            messages = json.loads((folder / connection_retry["failed_folder"] / "input.json").read_text(encoding="utf-8"))
+            with performance.measure('retry_wait'):
+                while time.time() < connection_retry.get('not_before', 0):
+                    check_control()
+                    heartbeat()
+                    time.sleep(min(0.1, max(0, connection_retry['not_before'] - time.time())))
+                if model_slots is not None:
+                    model_slots.wait_retry(heartbeat, check_control)
+        retry = state.get("pending_format_retry")
+        if retry is not None and state["inflight"] is None:
+            if retry["kind"] != kind:
+                raise RuntimeError("Format retry does not match durable phase")
+            messages = format_retry_messages(messages, schema, retry["errors"])
+        pending = state["inflight"]
+        # A reservation binds its phase and original input across resume.
+        if pending is not None:
+            if pending["kind"] != kind:
+                raise RuntimeError("Inflight stage does not match durable phase")
+            call_folder = folder / pending["folder"]
+            messages = json.loads((call_folder / "input.json").read_text(encoding="utf-8"))
+        else:
+            check_control()
+            if state["model_calls_used"] >= max_model_calls:
+                raise BudgetExhausted()
+            call_key = f"model/{state['model_calls_used']:02d}-{kind}"
+            call_folder = folder / call_key
+            atomic_json(call_folder / "input.json", messages)
+            state["inflight"] = {"kind": kind, "folder": call_key}
+            if connection_retry is not None:
+                state['inflight']['connection_retry_attempt'] = connection_retry.get('attempt', 1)
+                state['inflight']['format_retry_attempt'] = connection_retry.get('format_retry_attempt', 0)
+                state['inflight']['provider_retry_attempt'] = connection_retry.get('provider_retry_attempt', 0)
+            if retry is not None:
+                state['inflight']['format_retry_attempt'] = retry.get('attempt', 1)
+            state.pop("pending_format_retry", None)
+            state.pop("pending_connection_retry", None)
+            state["model_calls_used"] += 1
+            try:
+                save("model_call_reserved", {
+                    "kind": kind,
+                    "folder": call_key,
+                    "input_sha256": hashlib.sha256((call_folder / "input.json").read_bytes()).hexdigest(),
+                })
+            except CallLimit:
+                state["model_calls_used"] -= 1
+                state["inflight"] = None
+                raise BudgetExhausted()
+        return call_folder, messages
+
+    def schedule_retry(kind, call_folder, exc):
+        trace = call_folder / "result.json"
+        failure = json.loads(trace.read_text(encoding="utf-8")) if trace.exists() else {}
+        if release_auth_rejection(state, failure):
+            save('auth_rejection_reservation_released', {
+                'folder': state['inflight']['folder'], 'http_status': 401,
+                'result_sha256': hashlib.sha256(trace.read_bytes()).hexdigest(),
+                'reason': 'invalid_api_key; no inference response or stream chunks'})
+            return False
+        option = request_repair_option(failure, state.get('provider_request_options', {}))
+        if option and state['model_calls_used'] < max_model_calls:
+            failed_folder = state['inflight']['folder']
+            state.setdefault('provider_request_options', {})[option] = False
+            state['request_repairs_used'] = state.get('request_repairs_used', 0) + 1
+            state['inflight'] = None
+            save('request_parameter_repair_scheduled', {'kind':kind, 'failed_folder':failed_folder,
+                'omitted_optional_parameter':option, 'reason':failure['provider_diagnosis']})
+            return True
+        retry_attempt = state['inflight'].get('connection_retry_attempt', 0)
+        format_attempt = state['inflight'].get('format_retry_attempt', 0)
+        provider_attempt = state['inflight'].get('provider_retry_attempt', 0)
+        delay = transient_retry_delay(failure, provider_attempt)
+        if delay is not None and state['model_calls_used'] < max_model_calls:
+            state['provider_retries_used'] = state.get('provider_retries_used', 0) + 1
+            state['inflight'] = None
+            state['pending_connection_retry'] = {'kind': kind,
+                'failed_folder': call_folder.relative_to(folder).as_posix(),
+                'attempt': retry_attempt, 'format_retry_attempt': format_attempt,
+                'provider_retry_attempt': provider_attempt + 1, 'not_before': time.time() + delay}
+            if model_slots is not None:
+                model_slots.backoff(delay)
+            save('provider_retry_scheduled', {'http_status': failure.get('http_status'),
+                'failed_call_folder': call_folder.relative_to(folder).as_posix(),
+                'attempt': provider_attempt + 1, 'delay_seconds': delay})
+            return True
+        if (
+            str(exc) == "connection_failed"
+            and failure.get("remote_outcome") == "not_sent"
+            and failure.get("retryable") is True
+            and retry_attempt < len(CONNECTION_RETRY_DELAYS)
+            and state["model_calls_used"] < max_model_calls
+        ):
+            state["connection_retries_used"] = state.get("connection_retries_used", 0) + 1
+            state["inflight"] = None
+            delay = CONNECTION_RETRY_DELAYS[retry_attempt]
+            state["pending_connection_retry"] = {"kind": kind, "failed_folder": call_folder.relative_to(folder).as_posix(),
+                "attempt": retry_attempt + 1, 'not_before': time.time() + delay,
+                'format_retry_attempt': format_attempt, 'provider_retry_attempt': provider_attempt}
+            save("connection_retry_scheduled", {"failed_call_folder": str(call_folder.relative_to(folder)),
+                 "remote_outcome": "not_sent", "network_diagnosis": failure.get("network_diagnosis"),
+                 'attempt': retry_attempt + 1, 'delay_seconds': delay,
+                 "scope": "bounded retries per node within original target and task budgets"})
+            return True
+        if str(exc) != "invalid_output" or format_attempt >= FORMAT_RETRY_LIMIT or state["model_calls_used"] >= max_model_calls:
+            return False
+        # Format repair reserves another call only after a response was recorded.
+        errors = failure.get("validation_errors", [])
+        state["format_retries_used"] = state.get("format_retries_used", 0) + 1
+        state["inflight"] = None
+        state["pending_format_retry"] = {"kind": kind, "errors": errors, 'attempt': format_attempt + 1}
+        save("format_retry_scheduled", {"failed_call_folder": str(call_folder.relative_to(folder)), "errors": errors,
+            'attempt': format_attempt + 1, 'limit': FORMAT_RETRY_LIMIT})
+        return True
+
+    def invoke_admitted(kind, messages, schema):
+        while True:
+            call_folder, messages = reserve(kind, messages, schema)
+            completed = call_folder / "parsed-output.json"
+            if completed.exists():
+                return schema.model_validate_json(completed.read_text(encoding="utf-8"))
+            try:
+                with performance.measure('model_call:' + kind):
+                    output = calls.call(
+                        messages, schema, call_folder, heartbeat=heartbeat,
+                        **({'request_options': state['provider_request_options']}
+                           if state.get('provider_request_options') else {}),
+                    )
+            except ModelCallFailure as exc:
+                if schedule_retry(kind, call_folder, exc):
+                    continue
+                raise
+            atomic_json(completed, output.model_dump())
+            save("model_call_completed", {"kind": kind, "folder": state["inflight"]["folder"]})
+            return output
+
+    def invoke(kind, messages, schema):
+        if model_slots is None:
+            return invoke_admitted(kind, messages, schema)
+        with ExitStack() as stack:
+            with performance.measure('model_slot_wait'):
+                stack.enter_context(model_slots.slot(heartbeat, check_control))
+            return invoke_admitted(kind, messages, schema)
+
+    return invoke
+
+
 def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path, max_model_calls: int,
               cumulative_call_limit: int | None = None, resume_run_id: str | None = None,
               executor_owner: str | None = None, alternate_frame=None, model_slots=None,observation_cache=None) -> dict:
@@ -200,26 +352,25 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
 
     def precheck_batches(current):
         from app.agent.appearance import precheck_observation_batches
-        # The schedule uses frozen frame geometry, source view and crop
-        # inventory only, never model answers. Recompute after every source or
-        # frame switch; do not cache visibility or admission decisions.
+        # Cache the crop schedule by frame and source camera. Admission is evaluated separately.
         key = (current.packet_id, current.source_view, current.source_camera_object_id)
         if key not in observation_batches:
             observation_batches.clear()
             observation_batches[key] = precheck_observation_batches(current)
         batches = observation_batches[key]
-        reused=set(state.get('reused_scene_observation_ids',[]))
+        reused = set(state.get('reused_scene_observation_ids', []))
         if reused:
-            remaining=[m for batch in batches for m in batch if m['object_id'] not in reused]
-            batches=[remaining[start:start+16] for start in range(0,len(remaining),16)]
+            remaining = [m for batch in batches for m in batch if m['object_id'] not in reused]
+            batches = [remaining[start:start + 16] for start in range(0, len(remaining), 16)]
         if state.get('precheck_identity_focus') == list(key):
             from app.agent.appearance import identity_first_batches
-            batches=identity_first_batches(current, batches)
-        # Late peer results shrink a batch in place. Never repack completed or
-        # reserved batches: their durable index/request must keep its identity.
-        late=state.get('precheck_reused_batch_ids',{})
-        return [[m for m in batch if m['object_id'] not in late.get(str(index),[])]
-            for index,batch in enumerate(batches)] if late else batches
+            batches = identity_first_batches(current, batches)
+        # Late reuse only shrinks batches in place, preserving their durable indices.
+        late = state.get('precheck_reused_batch_ids', {})
+        return [
+            [m for m in batch if m['object_id'] not in late.get(str(index), [])]
+            for index, batch in enumerate(batches)
+        ] if late else batches
 
     def heartbeat():
         nonlocal last_renewal
@@ -233,7 +384,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
         store.renew_executor(executor)
         state["elapsed_active_seconds"] = round(prior_elapsed + time.perf_counter() - started, 6)
         snapshot = store.save(run_id, owner, state, kind, payload or {})
-        # JSON is a derived readable mirror; SQLite snapshot/events are authoritative.
+        # SQLite owns the checkpoint. The JSON mirror is for inspection.
         if isinstance(snapshot, str):
             atomic_json_text(folder / "checkpoint.json", snapshot)
         else:
@@ -245,137 +396,8 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
         if command in {'pause', 'stop'}:
             raise ControlRequested(command)
 
-    def invoke(kind, messages, schema):
-        if model_slots is None:
-            return invoke_admitted(kind, messages, schema)
-        with ExitStack() as stack:
-            with performance.measure('model_slot_wait'):
-                stack.enter_context(model_slots.slot(heartbeat, check_control))
-            return invoke_admitted(kind, messages, schema)
-
-    def invoke_admitted(kind, messages, schema):
-        connection_retry = state.get("pending_connection_retry")
-        if connection_retry is not None and state["inflight"] is None:
-            if connection_retry["kind"] != kind:
-                raise RuntimeError("Connection retry does not match durable phase")
-            messages = json.loads((folder / connection_retry["failed_folder"] / "input.json").read_text(encoding="utf-8"))
-            with performance.measure('retry_wait'):
-                while time.time() < connection_retry.get('not_before', 0):
-                    command = store.control(run_id)
-                    if command in {'pause', 'stop'}:
-                        raise ControlRequested(command)
-                    heartbeat()
-                    time.sleep(min(0.1, max(0, connection_retry['not_before'] - time.time())))
-                if model_slots is not None:
-                    model_slots.wait_retry(heartbeat, check_control)
-        retry = state.get("pending_format_retry")
-        if retry is not None and state["inflight"] is None:
-            if retry["kind"] != kind:
-                raise RuntimeError("Format retry does not match durable phase")
-            messages = format_retry_messages(messages, schema, retry["errors"])
-        pending = state["inflight"]
-        if pending is not None:
-            if pending["kind"] != kind:
-                raise RuntimeError("Inflight stage does not match durable phase")
-            call_folder = folder / pending["folder"]
-            messages = json.loads((call_folder / "input.json").read_text(encoding="utf-8"))
-        else:
-            command = store.control(run_id)
-            if command in {"pause", "stop"}:
-                raise ControlRequested(command)
-            if state["model_calls_used"] >= max_model_calls:
-                raise BudgetExhausted()
-            call_key = f"model/{state['model_calls_used']:02d}-{kind}"
-            call_folder = folder / call_key
-            atomic_json(call_folder / "input.json", messages)
-            state["inflight"] = {"kind": kind, "folder": call_key}
-            if connection_retry is not None:
-                state['inflight']['connection_retry_attempt'] = connection_retry.get('attempt', 1)
-                state['inflight']['format_retry_attempt'] = connection_retry.get('format_retry_attempt', 0)
-                state['inflight']['provider_retry_attempt'] = connection_retry.get('provider_retry_attempt', 0)
-            if retry is not None:
-                state['inflight']['format_retry_attempt'] = retry.get('attempt', 1)
-            state.pop("pending_format_retry", None)
-            state.pop("pending_connection_retry", None)
-            state["model_calls_used"] += 1
-            try:
-                save("model_call_reserved", {"kind": kind, "folder": call_key,
-                                             "input_sha256": hashlib.sha256((call_folder / "input.json").read_bytes()).hexdigest()})
-            except CallLimit:
-                state["model_calls_used"] -= 1
-                state["inflight"] = None
-                raise BudgetExhausted()
-        completed = call_folder / "parsed-output.json"
-        if completed.exists():
-            return schema.model_validate_json(completed.read_text(encoding="utf-8"))
-        try:
-            with performance.measure('model_call:' + kind):
-                output = calls.call(messages, schema, call_folder, heartbeat=heartbeat,
-                    **({'request_options':state['provider_request_options']} if state.get('provider_request_options') else {}))
-        except ModelCallFailure as exc:
-            trace = call_folder / "result.json"
-            failure = json.loads(trace.read_text(encoding="utf-8")) if trace.exists() else {}
-            if release_auth_rejection(state, failure):
-                save('auth_rejection_reservation_released', {
-                    'folder': state['inflight']['folder'], 'http_status': 401,
-                    'result_sha256': hashlib.sha256(trace.read_bytes()).hexdigest(),
-                    'reason': 'invalid_api_key; no inference response or stream chunks'})
-                raise
-            option = request_repair_option(failure, state.get('provider_request_options', {}))
-            if option and state['model_calls_used'] < max_model_calls:
-                failed_folder = state['inflight']['folder']
-                state.setdefault('provider_request_options', {})[option] = False
-                state['request_repairs_used'] = state.get('request_repairs_used', 0) + 1
-                state['inflight'] = None
-                save('request_parameter_repair_scheduled', {'kind':kind, 'failed_folder':failed_folder,
-                    'omitted_optional_parameter':option, 'reason':failure['provider_diagnosis']})
-                return invoke_admitted(kind, messages, schema)
-            retry_attempt = state['inflight'].get('connection_retry_attempt', 0)
-            format_attempt = state['inflight'].get('format_retry_attempt', 0)
-            provider_attempt = state['inflight'].get('provider_retry_attempt', 0)
-            delay = transient_retry_delay(failure, provider_attempt)
-            if delay is not None and state['model_calls_used'] < max_model_calls:
-                state['provider_retries_used'] = state.get('provider_retries_used', 0) + 1
-                state['inflight'] = None
-                state['pending_connection_retry'] = {'kind': kind,
-                    'failed_folder': call_folder.relative_to(folder).as_posix(),
-                    'attempt': retry_attempt, 'format_retry_attempt': format_attempt,
-                    'provider_retry_attempt': provider_attempt + 1, 'not_before': time.time() + delay}
-                if model_slots is not None:
-                    model_slots.backoff(delay)
-                save('provider_retry_scheduled', {'http_status': failure.get('http_status'),
-                    'failed_call_folder': call_folder.relative_to(folder).as_posix(),
-                    'attempt': provider_attempt + 1, 'delay_seconds': delay})
-                return invoke_admitted(kind, messages, schema)
-            if (str(exc) == "connection_failed" and failure.get("remote_outcome") == "not_sent"
-                    and failure.get("retryable") is True and retry_attempt < len(CONNECTION_RETRY_DELAYS)
-                    and state["model_calls_used"] < max_model_calls):
-                state["connection_retries_used"] = state.get("connection_retries_used", 0) + 1
-                state["inflight"] = None
-                delay = CONNECTION_RETRY_DELAYS[retry_attempt]
-                state["pending_connection_retry"] = {"kind": kind, "failed_folder": call_folder.relative_to(folder).as_posix(),
-                    "attempt": retry_attempt + 1, 'not_before': time.time() + delay,
-                    'format_retry_attempt': format_attempt, 'provider_retry_attempt': provider_attempt}
-                save("connection_retry_scheduled", {"failed_call_folder": str(call_folder.relative_to(folder)),
-                     "remote_outcome": "not_sent", "network_diagnosis": failure.get("network_diagnosis"),
-                     'attempt': retry_attempt + 1, 'delay_seconds': delay,
-                     "scope": "bounded retries per node within original target and task budgets"})
-                return invoke_admitted(kind, messages, schema)
-            format_attempt = state['inflight'].get('format_retry_attempt', 0)
-            if str(exc) != "invalid_output" or format_attempt >= FORMAT_RETRY_LIMIT or state["model_calls_used"] >= max_model_calls:
-                raise
-            # A recorded invalid response has a known outcome. This new call counts
-            # against the same budget; unknown network outcomes never enter this path.
-            errors = failure.get("validation_errors", [])
-            state["format_retries_used"] = state.get("format_retries_used", 0) + 1
-            state["inflight"] = None
-            state["pending_format_retry"] = {"kind": kind, "errors": errors, 'attempt': format_attempt + 1}
-            save("format_retry_scheduled", {"failed_call_folder": str(call_folder.relative_to(folder)), "errors": errors,
-                'attempt': format_attempt + 1, 'limit': FORMAT_RETRY_LIMIT})
-            return invoke_admitted(kind, messages, schema)
-        atomic_json(completed, output.model_dump())
-        save("model_call_completed", {"kind": kind, "folder": state["inflight"]["folder"]})
-        return output
+    invoke = _model_invoker(state, calls, folder, max_model_calls, save=save, heartbeat=heartbeat,
+                            check_control=check_control, performance=performance, model_slots=model_slots)
 
     @performance.measure('sample_identity_check')
     def check_sample_identity(stage):
@@ -495,8 +517,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                 generated=bool(state.get('final_expression')), model_calls_used=state['model_calls_used'])
 
     def try_alternate_source(current, reason, *, after_identity_failure=False):
-        # Each rejected camera is remembered durably. A new camera needs its own
-        # RGB visibility check; positive observations never transfer across views.
+        # Keep camera rejections across resume and check RGB visibility on each new view.
         from app.agent.scene_grounding import SOURCE_RETRY_POLICY,NATIVE_OWNER_RETRY_POLICY
         post_write = (after_identity_failure
             and current.task.get('scene_source_retry_policy') in {SOURCE_RETRY_POLICY,NATIVE_OWNER_RETRY_POLICY}
@@ -534,8 +555,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
             command = store.control(run_id)
             if command in {'pause', 'stop'}:
                 raise ControlRequested(command)
-            # Preparation and RGB observation are distinct: a new frame must pass
-            # its own identity and clear-visibility checks before generation.
+            # A prepared replacement frame still needs fresh RGB and identity checks.
             save('alternate_frame_preparation_started', {'rejected_timestamps': frames, 'reason': reason})
             updated = alternate_frame(current, frames, heartbeat)
             if updated is None:
@@ -614,8 +634,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                     'expression':sentence.expression.strip(),'predicate_ids':[],'visual_attributes':[]}}]
                 state['research_baseline_delivered']=bool(sentence.expression.strip())
                 finish(False,'research_fixed_output_delivered' if sentence.expression.strip() else 'research_fixed_abstained')
-                # Delivery is not a quality verdict. Never publish this baseline
-                # through production training/export or claim self-verification.
+                # Baseline delivery ends here. Independent review supplies its quality verdict.
                 break
             elif phase == 'precheck_target':
                 if not current.provenance.get('scene_image_candidates'):
@@ -652,14 +671,10 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         batches=precheck_batches(current)
                 if current.task.get('annotation_search'):
                     available = max_model_calls - state['model_calls_used']
-                    # Keep one focused repair/fallback call as well as generation
-                    # and both blind checks, rather than consuming all on crops.
+                    # Reserve calls for a focused repair, writing and both blind checks.
                     limit = max(0, available - 4)
                     if allows_partial(current) and available >= 3:
-                        # A focused scene batch plus local rendering and two
-                        # blind checks fits the last three calls. Clear targets
-                        # need this opportunity too; do not skip all evidence
-                        # acquisition just because model generation costs more.
+                        # A focused observation and two blind checks fit if wording is local.
                         if available < 3:
                             finish(False, 'insufficient_validation_budget')
                             break
@@ -675,9 +690,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         from app.agent.appearance import identity_first_batches
                         focused = identity_first_batches(current, batches)
                         if len(focused) != len(batches) and len(focused) <= limit:
-                            # Planning hypothesis only: could a consistent source
-                            # identity observation suffice? Never persist this as
-                            # observed evidence or use it to accept the target.
+                            # Test whether target-only reobservation could suffice before spending a call.
                             camera = next(v.camera_name for v in current.views if v.camera_label == current.source_view)
                             hypothetical = {**state.get('candidate_appearance',{}),current.target_object_id: {
                                 **observed.model_dump(), 'observed_camera_name': camera}}
@@ -702,9 +715,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                 reused_count=0
                 if (observation_cache is not None and not disputed_landmarks and manifest and state['inflight'] is None
                         and not state.get('pending_format_retry') and not state.get('pending_connection_retry')):
-                    # Other targets may finish observations while this target is
-                    # reading earlier batches. Check again just before billing,
-                    # without waiting on peers or altering a reserved request.
+                    # Recheck peer results immediately before reserving a call for this batch.
                     scope=(state.get('provider_scope'),state['model'],state['base_url'],state['code_hashes'])
                     with performance.measure('scene_observation_reuse_lookup'):
                         cached,receipts=observation_cache.reuse(current,manifest,scope,EVIDENCE_ROOT)
@@ -743,8 +754,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                 from app.agent.appearance import source_attribute_conflicts
                 conflicts = source_attribute_conflicts(current,
                     VisualObservation.model_validate(state['target_precheck_observation']), state['candidate_appearance'])
-                # A focused correction may have consumed an extra request since
-                # this schedule was planned. Keep writing and both blind checks.
+                # Recheck the budget after any focused correction consumed a call.
                 stop_observing = (sufficient or bool(visibility_error) or bool(conflicts)
                     or max_model_calls - state['model_calls_used'] <= 3)
                 state.update(phase='precheck_decision' if stop_observing or index+1 == len(batches) else 'precheck_candidates',
@@ -760,8 +770,6 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
             elif phase == 'recheck_source_attributes':
                 from app.agent.appearance import observation_messages, checked_observations
                 manifest = state['source_attribute_recheck_manifest']
-                # Focus on the actual competing units in their marked RGB
-                # contexts, without supplying prior answers or suggested labels.
                 checked = invoke('recheck_source_attributes',
                     observation_messages(current, EVIDENCE_ROOT, manifest), SceneVisualObservation)
                 records = checked_observations(current, checked, manifest)
@@ -773,10 +781,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                     'previous_observation': state['target_precheck_observation'],
                     'previous_candidate_observations': {oid: state.get('candidate_appearance', {}).get(oid)
                         for oid in records}, 'observations': records, 'observation': observed.model_dump()})
-                # The earlier anonymous TARGET check remains an independent
-                # comparator: disagreements still remove attributes. Focused
-                # rival observations supersede the broad-batch readings, with
-                # both versions retained above for audit.
+                # Replace rival readings while retaining the anonymous target check as a comparator.
                 state.setdefault('candidate_appearance', {}).update({oid: record for oid, record in records.items()
                     if oid != current.target_object_id})
                 state.update(target_precheck_observation=observed.model_dump(),
@@ -791,8 +796,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                     'packet_id':current.packet_id, 'source_view':current.source_view,
                     'previous_observations':{oid:state.get('candidate_appearance',{}).get(oid) for oid in records},
                     'observations':records})
-                # As with focused rival checks, keep the broad reading in audit
-                # and use the fresh source-specific evidence. Never alter target evidence.
+                # Update landmark evidence and retain the prior observation in the audit trail.
                 state.setdefault('candidate_appearance',{}).update(records)
                 state.update(phase='precheck_decision', inflight=None)
                 save('feedback_landmarks_rechecked', {'object_ids':list(records), 'source_view':current.source_view})
@@ -840,15 +844,13 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         continue
                 observed = VisualObservation.model_validate(state['target_precheck_observation'])
                 current, result = expand_relations(current, state.get('candidate_appearance'), target_observation=observed)
-                # Keep the exact predicate/landmark catalog behind a failed
-                # cue bound as well as behind successful admission.
+                # Preserve the catalog that produced the admission decision for replay.
                 state['current_packet'] = current.model_dump(mode='json')
                 plan = admission_plan(current, observed, state.get('candidate_appearance', {}), result['anchors'])
                 state['admission'] = plan
                 state['relations_acquired'] = True
                 state['tool_results'].append(result)
-                # Feedback must guide acquisition, not merely reject the final sentence.
-                # Do this on the reviewed source before generic relooks or a view switch.
+                # Investigate feedback on its reviewed source before switching views.
                 from app.agent.appearance import feedback_landmark_report
                 report=feedback_landmark_report(current)
                 if report and state.get('feedback_landmark_acquisition',{}).get('packet_id')!=current.packet_id:
@@ -882,11 +884,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                 gaps = (source_attribute_gaps(current, observed, state.get('candidate_appearance'))
                     if needs_scene_search else [])
                 if gaps and not conflicts:
-                    # Acquisition planning only: spend a focused call when
-                    # confirming the omitted cues could actually solve the
-                    # current ambiguity. Never persist these hypothetical
-                    # target attributes or consume the last fallback on a
-                    # color shared by every remaining barricade.
+                    # Hypothetical attributes only rank useful observations. They never enter evidence.
                     attributes = [*observed.attributes, *[VisualAttribute.model_validate(a) for a in gaps]]
                     possible = False
                     if len(attributes) <= 6:
@@ -936,11 +934,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         save('source_identity_recheck_planned', {'camera_name': item['camera_name'],
                             'candidate_id': item['candidate_id'], 'reason': plan['reason']})
                         continue
-                # An attribute/identity correction interrupts the frozen crop
-                # schedule; it must not discard its untouched tail. Even a
-                # persistent color conflict may leave useful subtype/relations.
-                # Resume by durable index, before generic relooks/frame changes,
-                # only when the target remains admissible and calls still fit.
+                # Resume untouched crop batches by durable index after a focused correction.
                 pending_batches = precheck_batches(current)[:state.get('precheck_batch_limit', 0)]
                 pending_index = state.get('precheck_batch_index', 0)
                 if (needs_scene_search and (state.get('source_attributes_rechecked') or not conflicts)
@@ -953,7 +947,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         'reason':'finish interrupted scheduled evidence before relooks or switching source'})
                     continue
                 identity_conflicts = []
-                if (plan['passed'] and current.task.get('annotation_search') and not plan.get('unique_plan_found')):
+                if plan['passed'] and current.task.get('annotation_search') and not plan.get('unique_plan_found'):
                     from app.quality.admission import distinguishing_cue_bound, native_identity_conflicts
                     bound = distinguishing_cue_bound(current, observed, state.get('candidate_appearance', {}))
                     if not bound['can_distinguish']:
@@ -961,9 +955,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         if identity_conflicts:
                             state['distinguishing_cue_bound'] = {**bound,'native_identity_conflicts':identity_conflicts}
                             save('native_identity_ambiguity_detected', state['distinguishing_cue_bound'])
-                            # Prefer a fresh source for the unresolved native
-                            # identities while its full retry still fits. If
-                            # unavailable, keep the ordinary bounded relook.
+                            # Try another source while the budget still covers its full retry.
                             if try_alternate_source(current, 'precheck_native_identity_ambiguous'):
                                 continue
                 if (needs_scene_search and current.task.get('annotation_search')
@@ -1000,8 +992,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                             source = next((m for m in [item,*item.get('alternatives',[])]
                                 if m.get('camera_name') == source_camera),None)
                             if source is not None:
-                                # Asking specifically about an unknown attribute
-                                # is not a duplicate ordinary read of these pixels.
+                                # An attribute-specific request may revisit the same pixels.
                                 manifest.append({**source,'attribute_recheck':landmark_requirements[item['object_id']]})
                                 if len(manifest) == 16:
                                     break
@@ -1031,10 +1022,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                     resolve_target_observation(observed,(appearance_observations or {}).get(current.target_object_id),
                         allow_partial=allows_partial(current)).model_dump()}
                 joint_plan = writing_plan(current, joint_observations)
-                # Explicit ambiguity feedback calls for new evidence before
-                # paying to test another generic sentence on the rejected view.
-                # Likewise, a suggested landmark with unresolved appearance is
-                # a reason to try one other source, never to invent its color.
+                # Seek fresh evidence when ambiguity or an unresolved landmark blocks the reviewed view.
                 requested_landmarks=[r for r in feedback_relations(current.task) if not r['denied']]
                 missing_landmark=(current.task.get('chinese_landmark_policy')=='literal-chinese-landmarks-v1'
                     and requested_landmarks and not (joint_plan or {}).get('feedback_alignment',{}).get('requested_relation_selected'))
@@ -1073,9 +1061,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                     state['distinguishing_cue_bound'] = {**bound, **(
                         {'native_identity_conflicts':identity_conflicts} if identity_conflicts else {})}
                     if not bound['can_distinguish'] and not plan.get('requires_full_scene'):
-                        # Further wording retries cannot create missing evidence.
-                        # Leave the full evidence and rivals for audit; the batch
-                        # proceeds to another object under its existing budget.
+                        # Record the evidence shortfall so a wording-only retry cannot consume the quota.
                         plan.update(passed=False, reason='precheck_native_identity_ambiguous'
                             if identity_conflicts else 'precheck_no_distinguishing_cues')
                         save('distinguishing_cues_exhausted', state['distinguishing_cue_bound'])
@@ -1089,15 +1075,13 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                 state['resolved_target_observation'] = resolve_target_observation(
                     observed, effective_observations(current, state.get('candidate_appearance')).get(current.target_object_id),
                     allow_partial=allows_partial(current)).model_dump()
-                # Keep the anonymous scene observation intact for replay/audit.
                 state.setdefault('candidate_appearance', {}).setdefault(current.target_object_id, observed.model_dump())
                 state.update(phase='decide', inflight=None)
                 save('annotation_admitted', plan)
             elif phase == "decide":
                 context, _ = decision_context(current, state)
                 if state["inflight"] is not None:
-                    # Reserved calls already count against the budget. Validate resumed
-                    # choices against the exact tools offered before reservation.
+                    # On resume, validate the choice against the tool menu from the reserved request.
                     saved_input = folder / state["inflight"]["folder"] / "input.json"
                     context = json.loads(json.loads(saved_input.read_text(encoding="utf-8"))[-1]["content"])
                 if len(context["allowed_tools"]) == 1:
@@ -1294,8 +1278,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                 if "rgb" not in current.task.get("training_input_capabilities", []) or not appearance_views(current):
                     check = {"passed": False, "errors": ["visual_evidence_unavailable"]}
                 else:
-                    # The precheck observed this immutable source crop without seeing
-                    # any generated sentence; reuse it rather than billing twice.
+                    # Reuse the precheck's observation of this crop. It was independent of the draft.
                     if state.get('admission', {}).get('passed'):
                         observation_source = 'precheck'
                         observed = resolve_target_observation(
@@ -1313,8 +1296,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         else:
                             raw = invoke('appearance', appearance_messages(current), VisualObservation)
                             observation_source = 'model_call'
-                            # Cache only within this run and immutable source. A
-                            # failed identity check may still need a fresh look.
+                            # Scope reuse to the run and source so identity retries can reobserve.
                             if target_visibility_error(current, raw, state.get('candidate_appearance')) is None:
                                 state['appearance_observation'] = {'packet_id': current.packet_id,
                                     'source_view': current.source_view, 'observation': raw.model_dump()}
@@ -1365,8 +1347,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                         attempt=state['attempts'][-1]
                         attempt['verification'] = failure
                         from app.agent.scene_grounding import available
-                        # Only ambiguity can request a new proof. Appearance,
-                        # language, evidence identity and truthful claims remain gates.
+                        # The whole-scene fallback is available only for unresolved ambiguity.
                         from app.schemas.contracts import GroundResult as IdealParse
                         ideal=verify_tool_grounding(current,generated,IdealParse(candidate_ids=[],
                             parsed_predicate_ids=generated.predicate_ids,parsed_visual_attributes=generated.visual_attributes,
@@ -1505,8 +1486,7 @@ def run_agent(packet: EvidencePacket, calls, max_repairs: int, output_root: Path
                 save("counterfactual_checked", check)
                 if len(attempt["counterfactual_checks"]) == len(plan.cases):
                     attempt["counterfactual"] = counterfactual_summary(plan, attempt["counterfactual_checks"])
-                    # A reader inconsistency is a validation risk, not evidence that
-                    # the known-true original text must be rewritten or published.
+                    # A reader inconsistency belongs in the validation record.
                     finish(True, "oracle_and_counterfactual_checks_passed" if attempt["counterfactual"]["passed"] else "oracle_passed_counterfactual_reader_inconsistent")
             else:
                 raise RuntimeError("Unknown durable phase")

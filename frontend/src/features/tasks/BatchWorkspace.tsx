@@ -101,21 +101,23 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
   const [resultScope, setResultScope] = useState('results')
   const [pollVersion, setPollVersion] = useState(0)
   const [observedAt, setObservedAt] = useState(0)
-  const [recordSelection, setRecordSelection] = useState<{ jobId: string; ordinal: number } | null>(null)
+  const [recordSelection, setRecordSelection] = useState<{ jobId: string; ordinal: number; direction?: number } | null>(null)
   const [datasetSplit, setDatasetSplit] = useState<'train' | 'validation'>('train')
   const [pageVisible, setPageVisible] = useState(() => typeof document === 'undefined' || document.visibilityState !== 'hidden')
   const [progress, setProgress] = useState<Progress | null>(null)
   const [progressError, setProgressError] = useState('')
   const [progressObservedAt, setProgressObservedAt] = useState(0)
-  const [progressUnavailable, setProgressUnavailable] = useState(false)
   const [metricsRequestedJob, setMetricsRequestedJob] = useState<string | null>(null)
-  const progressJob = (chosen && jobs.some(j => j.job_id === chosen) ? chosen : '') || snapshot?.job_id || activeJob || jobs[0]?.job_id
-  const live = progress?.job_id === progressJob && (progress?.measured_at ?? 0) >= (snapshot?.measured_at ?? 0) ? progress : null
+  const progressJob = (chosen && (!jobsLoaded || jobs.some(j => j.job_id === chosen)) ? chosen : '')
+    || activeJob || jobs[0]?.job_id || (!jobsLoaded ? snapshot?.job_id : undefined)
+  const selectedSnapshot = snapshot?.job_id === progressJob ? snapshot : null
+  // Details and progress arrive independently. Merge only newer progress from the same task.
+  const live = progress?.job_id === progressJob && (progress?.measured_at ?? 0) >= (selectedSnapshot?.measured_at ?? 0) ? progress : null
   const detail = useMemo(() => {
-    if (snapshot) return live ? { ...snapshot, ...live } : snapshot
+    if (selectedSnapshot) return live ? { ...selectedSnapshot, ...live } : selectedSnapshot
     const job = jobs.find(j => j.job_id === live?.job_id)
     return job && live ? { ...job, ...live, items: [], events: [] } as JobDetail : null
-  }, [snapshot, live, jobs])
+  }, [selectedSnapshot, live, jobs])
   const metrics = metricsResult?.job_id === detail?.job_id ? metricsResult?.metrics : null
   const metricsError = metricsResult?.job_id === detail?.job_id ? metricsResult?.error : ''
   const metricsPending = metricsResult?.job_id === detail?.job_id ? metricsResult?.pending : ''
@@ -174,32 +176,41 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
     if (maintenanceBusy || !pollActive || busy) return
     const c = new AbortController()
     let timer: ReturnType<typeof setTimeout>
-    let intervalMs=10000
+    let intervalMs = 10000
     async function poll() {
-      let indexLoaded = false
       try {
         const index = await readPollingJson('/api/batches', c.signal, 45000) as { jobs: Job[]; active_batch_id: string | null }
         if (c.signal.aborted) return
-        indexLoaded = true
         setJobsLoaded(true); setJobsError('')
-        intervalMs=index.active_batch_id || index.jobs.some(job => job.executor_active || ['running', 'queued'].includes(job.status)) ? 10000 : 30000
+        intervalMs = index.active_batch_id || index.jobs.some(job => job.executor_active || ['running', 'queued'].includes(job.status)) ? 10000 : 30000
         setJobs(index.jobs); setActiveJob(index.active_batch_id || index.jobs.find(j => j.executor_active)?.job_id || null)
-        const id = (chosen && index.jobs.some(j => j.job_id === chosen) ? chosen : '') || index.active_batch_id || index.jobs[0]?.job_id
-        const next = id ? await readPollingJson('/api/batches/' + id + '?compact=true', c.signal, 45000) : null
-        if (!c.signal.aborted) { setDetail(next); setObservedAt(Date.now() / 1000); setSyncError('') }
       } catch (e) {
-        if (!c.signal.aborted) {
-          setSyncError(errorMessage(e))
-          if (!indexLoaded) setJobsError(errorMessage(e))
-        }
+        if (!c.signal.aborted) setJobsError(errorMessage(e))
       }
       finally { if (!c.signal.aborted) timer = setTimeout(() => void poll(), intervalMs) }
     }
     void poll()
     return () => { c.abort(); clearTimeout(timer) }
-  }, [chosen, pollVersion, maintenanceBusy, pollActive, busy])
+  }, [pollVersion, maintenanceBusy, pollActive, busy])
   useEffect(() => {
-    if (!progressJob || progressUnavailable || maintenanceBusy || !pollActive || busy) return
+    if (!progressJob || maintenanceBusy || !pollActive || busy) return
+    const c = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    let interval = 10000
+    async function pollDetail() {
+      try {
+        const next = await readPollingJson('/api/batches/' + progressJob + '?compact=true', c.signal, 45000) as JobDetail
+        if (c.signal.aborted) return
+        setDetail(next); setObservedAt(Date.now() / 1000); setSyncError('')
+        interval = next.executor_active || ['running', 'queued'].includes(next.status) ? 10000 : 30000
+      } catch (e) { if (!c.signal.aborted) setSyncError(errorMessage(e)) }
+      finally { if (!c.signal.aborted) timer = setTimeout(() => void pollDetail(), interval) }
+    }
+    void pollDetail()
+    return () => { c.abort(); clearTimeout(timer) }
+  }, [progressJob, pollVersion, maintenanceBusy, pollActive, busy])
+  useEffect(() => {
+    if (!progressJob || maintenanceBusy || !pollActive || busy) return
     const c = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     async function pollProgress() {
@@ -212,7 +223,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
       } catch (e) {
         if (!c.signal.aborted) {
           if ((e as { status?: number })?.status === 404) {
-            setProgressUnavailable(true); setProgressError(''); return
+            c.abort(); setProgressError(''); return
           }
           setProgressError(errorMessage(e))
         }
@@ -223,7 +234,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
     }
     void pollProgress()
     return () => { c.abort(); clearTimeout(timer) }
-  }, [progressJob, progressUnavailable, pollVersion, maintenanceBusy, pollActive, busy])
+  }, [progressJob, pollVersion, maintenanceBusy, pollActive, busy])
   const metricsJob = detail && !detail.executor_active && ['completed', 'blocked'].includes(detail.status) ? detail.job_id : null
   function requestMetrics(jobId: string) {
     setMetricsResult({ job_id: jobId, pending: "正在汇总历史调用记录，大任务可能需要数分钟。任务列表、标注结果与导出仍可使用。" })
@@ -256,8 +267,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
       }
     }
     void loadMetrics()
-    // A user-requested report is a single long read. Display polling, exports
-    // and tab visibility must not abort it and leave the server working alone.
+    // Keep the requested report alive while display polling is suspended.
     return () => { c.abort(); clearTimeout(timer) }
   }, [metricsJob, metricsRequestedJob, metricsVersion])
   const splitTargets = useMemo(() => catalog?.targets.filter(t => (t.official_split ?? 'training') === (datasetSplit === 'train' ? 'training' : 'validation')) ?? [], [catalog, datasetSplit])
@@ -319,12 +329,13 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
       setFeedback(["已删除 #{0}，已从有效结果和后续导出中排除。", item.ordinal])
     } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
   }
-  const recordItems = detail?.items.filter(isProcessingRecord) ?? []
-  const processedCounts = recordItems.reduce<Record<string, number>>((counts, item) => {
-    const status = item.manual_approved ? 'manual_approved' : ['rejected','discarded'].includes(item.manual_review?.verdict ?? '') ? item.manual_review!.verdict : item.status
+  const detailItems = detail?.items
+  const recordItems = useMemo(() => detailItems?.filter(isProcessingRecord) ?? [], [detailItems])
+  const processedCounts = useMemo(() => recordItems.reduce<Record<string, number>>((counts, item) => {
+    const status = item.manual_approved ? 'manual_approved' : ['rejected', 'discarded'].includes(item.manual_review?.verdict ?? '') ? item.manual_review!.verdict : item.status
     counts[status] = (counts[status] ?? 0) + 1
     return counts
-  }, {})
+  }, {}), [recordItems])
   const activeItem = recordItems.find(i => ['preparing','running'].includes(i.status))
   const timedItem = activeItem ?? recordItems.at(-1)
   const itemTiming = live && timedItem ? live.active_item_timings[String(timedItem.ordinal)]
@@ -338,9 +349,13 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
     ? recordItems.find(i => i.ordinal === recordSelection?.ordinal) : undefined
   const viewingItem = manualItem ?? followingItem
   const viewingIndex = recordItems.findIndex(i => i.ordinal === viewingItem?.ordinal)
+  const adjacentDirection = (manualItem && recordSelection?.direction) || 1
+  const adjacent = recordItems[viewingIndex + adjacentDirection] ?? recordItems[viewingIndex - adjacentDirection]
+  const nextPacketId = pollActive && !detail?.executor_active && viewingIndex >= 0 && adjacent?.packet_id !== viewingItem?.packet_id
+    ? adjacent?.packet_id : undefined
   function viewRecord(index: number) {
     const item = recordItems[index]
-    if (detail && item) setRecordSelection({ jobId: detail.job_id, ordinal: item.ordinal })
+    if (detail && item) setRecordSelection({ jobId: detail.job_id, ordinal: item.ordinal, direction: index < viewingIndex ? -1 : 1 })
   }
   function openProcess(item: Item) {
     if (item.expression && item.packet_id) onOpenPacket(item.packet_id, item.run_id ?? undefined)
@@ -508,7 +523,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
             {viewingItem.reason === 'precheck_target_occluded_or_uncertain' && viewingItem.visibility_observation?.visibility_reason && <p className="muted">{t("来源视角的模型判断：")}<span lang="en">{viewingItem.visibility_observation.visibility_reason}</span></p>}
             {!syncError && viewingItem.expression && <div className="live-description"><span>{viewingItem.manual_review?.verdict === 'discarded' ? t("已删除的描述 · 不用于训练") : viewingItem.manual_review?.verdict === 'rejected' ? t("人工不通过的描述 · 不用于训练") : ['needs_evidence','abstained','blocked'].includes(viewingItem.status) ? t("未通过的候选描述 · 不用于训练") : t("当前候选描述")}</span><p className="expression" lang="en">{viewingItem.expression}</p></div>}
             {syncError ? <p className="notice" role="status">{t("进度同步中断，已暂停场景展示；恢复后自动跟随当前物体。")}</p> : viewingItem.packet_id && (viewingItem.admission_status === 'passed' || viewingItem.expression || manualItem)
-              ? <AlignmentInspection key={detail.job_id + ':' + viewingItem.ordinal + ':' + viewingItem.packet_id + ':' + viewingItem.source_view} packetId={viewingItem.packet_id} preferredSourceView={viewingItem.source_view} liveTarget={viewingItem.display_target ?? viewingItem.target} embedded />
+              ? <AlignmentInspection key={detail.job_id + ':' + viewingItem.ordinal + ':' + viewingItem.packet_id + ':' + viewingItem.source_view} packetId={viewingItem.packet_id} preferredSourceView={viewingItem.source_view} liveTarget={viewingItem.display_target ?? viewingItem.target} nextPacketId={nextPacketId} embedded />
               : ['provider_account_rejected','provider_model_rejected'].includes(viewingItem.provider_diagnosis ?? '') ? null
               : viewingItem.packet_id ? <div className="scene-placeholder" role="status"><strong>{sampleExecuting ? t("正在确认来源视角中的目标身份") : t("候选尚未获得可靠描述，已跳过")}</strong><p>{sampleExecuting ? t("确认能辨认所选物体，并寻找可区分它的描述线索。局部遮挡不会直接否决标注。") : t("未将此候选作为标注样本；处理记录和原因已保留。")}</p></div>
               : <div className="scene-placeholder" role="status">{sampleExecuting&&<span className="loading-dot" aria-hidden="true" />}<strong>{sceneWaitingTitle}</strong><p>{sceneWaitingMessage}</p></div>}

@@ -62,6 +62,7 @@ class BatchSpec(BaseModel):
 
 
 def method_sources():
+    # Freeze application sources together so resume can detect mixed revisions.
     files = [*sorted((ROOT / "app").rglob("*.py")), ROOT / "scripts" / "convert_pointcloud.py",
              ROOT / "uv.lock", ROOT / "preprocessing" / "uv.lock"]
     return files

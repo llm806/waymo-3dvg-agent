@@ -7,45 +7,69 @@ Only the browser previews are sampled; source arrays and training inputs are unt
 from functools import lru_cache
 from itertools import product
 from datetime import datetime, timezone
+from gzip import compress
+from hashlib import sha256
+import json
 
 import numpy as np
 
-from app.infrastructure.artifacts import checked_asset
+from app.infrastructure.artifacts import asset_path, checked_asset
 from app.agent.console import load_packet
-from app.datasets.evidence import ROOT
+from app.datasets.evidence import EVIDENCE_ROOT, ROOT
 from app.quality.geometry import inside_oriented_box
 from app.datasets.training import read_scene
 from app.datasets.waymo import CAMERAS, CATEGORIES, O, P, V, WaymoReader
-
-
-from app.datasets.correspondence import associate_camera_boxes, apply_recorded_point_links, verified_native_objects, official_projection_boxes
+from app.schemas.training_contracts import SceneManifest
+from app.datasets.correspondence import display_label_components, official_projection_boxes, read_display_labels
 from app.datasets.camera_view import camera_views
 
 
-def native_camera_boxes(packet, scene, arrays):
-    reader = WaymoReader(ROOT / 'waymo_trainset')
-    components = ['camera_box', 'camera_to_lidar_box_association', 'projected_lidar_box']
-    for name in components:
-        source = packet.provenance['components'][name]
-        actual = reader.provenance(name, packet.context)
-        if (actual['file'], actual['sha256']) != (source['file'], source['sha256']):
-            raise ValueError('Native camera label source mismatch: ' + name)
-    rows = reader.rows('camera_box', packet.context, timestamp=packet.frame_timestamp_micros)
-    associations = reader.rows('camera_to_lidar_box_association', packet.context, timestamp=packet.frame_timestamp_micros)
-    objects = verified_native_objects(reader, packet)
-    return apply_recorded_point_links(associate_camera_boxes(rows, associations, packet.target_object_id, packet.target.category),
-        packet, scene=scene, arrays=arrays, objects=list(objects.values()),
-        projections=reader.rows('projected_lidar_box', packet.context, timestamp=packet.frame_timestamp_micros))
+def _file_marker(path):
+    stat = path.stat()
+    return (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
-def target_projection_boxes(packet):
+def _preview_revision(packet_id):
+    # A preview depends on both scene assets and the raw labels that bind them.
+    packet_path = asset_path(EVIDENCE_ROOT, f'{packet_id}/packet.json')
+    packet_marker = _file_marker(packet_path)
+    packet = load_packet(packet_id)
+    if not packet.scene:
+        raise ValueError('Official scene not prepared')
+    manifest_path = asset_path(ROOT, packet.scene.manifest_path)
+    manifest_marker = _file_marker(manifest_path)
+    scene = SceneManifest.model_validate_json(manifest_path.read_text(encoding='utf-8'))
+    assets = [
+        asset_path(manifest_path.parent, ref.path)
+        for ref in (scene.points, scene.calibration, *(c.image for c in scene.cameras))
+    ]
     reader = WaymoReader(ROOT / 'waymo_trainset')
-    actual = reader.provenance('projected_lidar_box', packet.context)
-    expected = packet.provenance['components']['projected_lidar_box']
-    if (actual['file'], actual['sha256']) != (expected['file'], expected['sha256']):
-        raise ValueError('Projected label source mismatch')
+    sources = [
+        reader.path(name, packet.context).resolve()
+        for name in display_label_components(packet, require_projection=True)
+    ]
+    if packet_marker != _file_marker(packet_path) or manifest_marker != _file_marker(manifest_path):
+        raise ValueError('Scene or evidence changed while loading the preview')
+    return packet.scene.manifest_sha256, (packet_marker, manifest_marker, *map(_file_marker, assets + sources))
+
+
+@lru_cache(maxsize=12)
+def _preview_payload(packet_id, manifest_hash, markers):
+    result = inspect_packet(packet_id, manifest_hash, preview_only=True)
+    # Publish only a preview built from the file versions checked before the read.
+    if _preview_revision(packet_id) != (manifest_hash, markers):
+        raise ValueError('Scene or evidence changed while loading the preview')
+    body = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+    return 'W/"' + sha256(body).hexdigest() + '"', body, compress(body, compresslevel=1, mtime=0)
+
+
+def scene_preview(packet_id):
+    return _preview_payload(packet_id, *_preview_revision(packet_id))
+
+
+def target_projection_boxes(packet, projections):
     result = {}
-    for row in reader.rows('projected_lidar_box', packet.context, timestamp=packet.frame_timestamp_micros):
+    for row in projections:
         if row[O] != packet.target_object_id:
             continue
         if row[V] in result:
@@ -72,30 +96,36 @@ def corners(box):
     return (local + box.center_m).tolist()
 
 
-def scene_objects(packet, xyz):
+def scene_objects(packet, xyz, reader, projections):
     """Frame-local observability; suitability is not a text quality certificate."""
     from app.quality.contrast import POLICY, contrast_plan
     from collections import Counter
     from app.datasets.waymo import clip_projection
-    reader = WaymoReader(ROOT / 'waymo_trainset')
-    projections = reader.rows('projected_lidar_box',packet.context,timestamp=packet.frame_timestamp_micros)
-    calibrations = {r[V]:r for r in reader.metadata_rows('camera_calibration',packet.context)}
+    calibrations = {r[V]: r for r in reader.metadata_rows('camera_calibration', packet.context)}
     result = []
-    projection_counts=Counter((row[O],row[V]) for row in projections)
+    projection_counts = Counter((row[O], row[V]) for row in projections)
     for obj in packet.candidates:
         views = {}
         for row in projections:
-            if row[O] != obj.object_id or projection_counts[(row[O],row[V])]!=1 or CATEGORIES.get(row[f'{P}.type'],'unknown')!=obj.category:
+            if (
+                row[O] != obj.object_id
+                or projection_counts[(row[O], row[V])] != 1
+                or CATEGORIES.get(row[f'{P}.type'], 'unknown') != obj.category
+            ):
                 continue
             calibration = calibrations.get(row[V])
             if not calibration:
                 continue
-            bounded = clip_projection(row,calibration['[CameraCalibrationComponent].width'],calibration['[CameraCalibrationComponent].height'])
+            bounded = clip_projection(
+                row,
+                calibration['[CameraCalibrationComponent].width'],
+                calibration['[CameraCalibrationComponent].height'],
+            )
             if bounded:
                 views[str(row[V])] = list(bounded)
-        count = int(inside_oriented_box(xyz,obj.center_m,obj.size_m,obj.heading_rad).sum())
+        count = int(inside_oriented_box(xyz, obj.center_m, obj.size_m, obj.heading_rad).sum())
         observable = obj.category != 'unknown' and count > 0 and bool(views)
-        plan = contrast_plan(packet.candidates,obj.object_id,packet.predicates)
+        plan = contrast_plan(packet.candidates, obj.object_id, packet.predicates)
         result.append({'object_id':obj.object_id,'category':obj.category,'center_m':obj.center_m,
             'corners':corners(obj),'converted_points':count,'projected_boxes':views,
             'observable':observable,'annotation_target':obj.object_id == packet.target_object_id,
@@ -105,30 +135,7 @@ def scene_objects(packet, xyz):
     return result
 
 
-# Retain cache_clear for diagnostics/tests, but re-verify every live read.
-@lru_cache(maxsize=0)
-def inspect_packet(packet_id: str, manifest_hash: str) -> dict:
-    packet = load_packet(packet_id)
-    if not packet.scene or packet.scene.manifest_sha256 != manifest_hash:
-        raise ValueError("Scene manifest mismatch")
-    path = checked_asset(ROOT, packet.scene.manifest_path, manifest_hash)
-    scene, arrays = read_scene(path.parent)
-    if (scene.context, scene.frame_timestamp_micros) != (packet.context, packet.frame_timestamp_micros):
-        raise ValueError("Scene/evidence identity mismatch")
-    xyz, projection = arrays["points"][:, :3], arrays["camera_projection"]
-    inside = inside_oriented_box(xyz, packet.target.center_m, packet.target.size_m, packet.target.heading_rad)
-    previews = sample_indices(np.flatnonzero(~inside), 18000)
-    target_indices = sample_indices(np.flatnonzero(inside), 4000)
-    camera_boxes = native_camera_boxes(packet, scene, arrays)
-    projection_mode = packet.task.get('image_identity_policy') == 'official-projection-v1'
-    reader = WaymoReader(ROOT / 'waymo_trainset')
-    projected = official_projection_boxes(reader.rows('projected_lidar_box', packet.context, timestamp=packet.frame_timestamp_micros) if 'projected_lidar_box' in packet.provenance.get('components', {}) else [],
-        packet.candidates, {c.camera_name: (c.width, c.height) for c in scene.cameras})
-    display_views = camera_views(path.parent, scene)
-    linked_cameras = [camera for camera,group in camera_boxes.items() if any(b['selected_target'] for b in group)]
-    if projection_mode:
-        linked_cameras = [camera for camera, group in projected.items() if any(b['object_id'] == packet.target_object_id for b in group)]
-    target_boxes = target_projection_boxes(packet)
+def pixel_views(packet, scene, xyz, projection, inside, target_boxes):
     views = []
     for camera in scene.cameras:
         evidence_view = next((v for v in packet.views if v.camera_name == camera.camera_name), None)
@@ -169,7 +176,36 @@ def inspect_packet(packet_id: str, manifest_hash: str) -> dict:
                       "pixels": pixels[pixel_sample].tolist(), "target_pixels": target_pixels[target_sample].tolist(),
                       "scene_points": np.concatenate(point_parts)[pixel_sample].tolist(),
                       "target_points": np.concatenate(target_point_parts)[target_sample].tolist(),
-                      "source_image": f"/api/evidence/{packet_id}/scene-assets/camera-{camera.camera_name}.jpg"})
+                      "source_image": f"/api/evidence/{packet.packet_id}/scene-assets/camera-{camera.camera_name}.jpg"})
+    return views
+
+
+# Retain cache_clear for diagnostics/tests, but re-verify every live read.
+@lru_cache(maxsize=0)
+def inspect_packet(packet_id: str, manifest_hash: str, *, preview_only: bool = False) -> dict:
+    packet = load_packet(packet_id)
+    if not packet.scene or packet.scene.manifest_sha256 != manifest_hash:
+        raise ValueError("Scene manifest mismatch")
+    path = checked_asset(ROOT, packet.scene.manifest_path, manifest_hash)
+    scene, arrays = read_scene(path.parent)
+    if (scene.context, scene.frame_timestamp_micros) != (packet.context, packet.frame_timestamp_micros):
+        raise ValueError("Scene/evidence identity mismatch")
+    xyz = arrays["points"][:, :3]
+    inside = inside_oriented_box(xyz, packet.target.center_m, packet.target.size_m, packet.target.heading_rad)
+    previews = sample_indices(np.flatnonzero(~inside), 18000)
+    target_indices = sample_indices(np.flatnonzero(inside), 4000)
+    reader = WaymoReader(ROOT / 'waymo_trainset')
+    objects_by_id, camera_boxes, projections = read_display_labels(reader, packet, scene, arrays, require_projection=True)
+    projection_mode = packet.task.get('image_identity_policy') == 'official-projection-v1'
+    projected = official_projection_boxes(projections, list(objects_by_id.values()),
+        {c.camera_name: (c.width, c.height) for c in scene.cameras})
+    display_views = camera_views(path.parent, scene)
+    linked_cameras = [camera for camera,group in camera_boxes.items() if any(b['selected_target'] for b in group)]
+    if projection_mode:
+        linked_cameras = [camera for camera, group in projected.items() if any(b['object_id'] == packet.target_object_id for b in group)]
+    target_boxes = target_projection_boxes(packet, projections)
+    views = [] if preview_only else pixel_views(packet, scene, xyz, arrays["camera_projection"], inside, target_boxes)
+    objects = [] if preview_only else scene_objects(packet, xyz, reader, projections)
     return {"status": "diagnostic_only", "independent_alignment_verified": False,
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "integrity_verified": True, "identity_verified": True,
@@ -179,7 +215,7 @@ def inspect_packet(packet_id: str, manifest_hash: str) -> dict:
             "point_count_matches_packet": scene.point_count == packet.scene.total_points,
             "target_point_count_matches_packet": int(inside.sum()) == packet.scene.target_points,
             "sensor_returns": scene.sensor_returns, "conversion_profile": scene.conversion["profile"],
-            "sources": scene.source_components, "views": views, "scene_objects": scene_objects(packet,xyz),
+            "sources": scene.source_components, "views": views, "scene_objects": objects,
             "packet_id": packet_id, "context": packet.context, "frame_timestamp_micros": packet.frame_timestamp_micros,
             "target_object_id": packet.target_object_id,
             "source_view": packet.source_view,

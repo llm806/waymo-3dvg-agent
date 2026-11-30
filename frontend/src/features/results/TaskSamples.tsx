@@ -98,11 +98,13 @@ export default function TaskSamples() {
   },[])
   useEffect(()=>{
     const c=new AbortController();let timer:ReturnType<typeof setTimeout>
-    function schedule(){timer=setTimeout(()=>{if(document.hidden)schedule();else void poll()},10000)}
+    let intervalMs=10000
+    function schedule(){timer=setTimeout(()=>{if(document.hidden)schedule();else void poll()},intervalMs)}
     async function poll(){try{
       const value=await readPollingJson('/api/batches',c.signal)
       if(c.signal.aborted)return
       setJobs(value.jobs);setLoaded(true);setJobsError('')
+      intervalMs=value.active_batch_id||value.jobs.some((j:Job)=>['running','queued'].includes(j.status))?10000:30000
       {
         const url=fromUrl();let desired=value.jobs.find((j:Job)=>j.job_id===url.job)?.job_id
         if(!linkResolved.current&&!desired&&(url.packet||url.run)) {

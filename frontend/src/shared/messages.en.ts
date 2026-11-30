@@ -1004,6 +1004,8 @@ export const english: Record<string, string> = {
   "标注进度": "Annotation progress",
   "校验原始数据": "Verify raw data",
   "校验场景文件与数据关联，读取官方像素投影…": "Validate scene files associated with data, read the official pixel projection...",
+  "校验并读取点云与图像预览…": "Validating and loading the point cloud and image preview…",
+  "正在加载…": "Loading…",
   "校验当前帧来源": "Verify Current Frame Source",
   "校验点云与图片": "Verify clouds and pictures",
   "样本 #": "Sample #",

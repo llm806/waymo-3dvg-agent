@@ -99,8 +99,7 @@ def prepare_recovery(service, job, *, dry_run=False):
         if item['target'].get('retry_authorization'):
             authorization = dict(item['target']['retry_authorization'])
             if state and authorization.pop('consumed_run_id',None):
-                # Resume an interrupted authorized round within its EXISTING
-                # cumulative ceiling; do not grant another twelve calls.
+                # Resume the authorized round within its original cumulative limit.
                 authorization.update(token=f'{attempt}-{item["ordinal"]}',
                     source_run_id=state['run_id'],continuation_of=authorization['token'],additional_calls=0)
             pending['retry_authorization'] = authorization

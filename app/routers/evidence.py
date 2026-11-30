@@ -1,10 +1,11 @@
 """Read-only access to already-built evidence; opening the UI never calls a model."""
 
 import json
+import re
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Path
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Path, Request
+from fastapi.responses import FileResponse, Response
 
 from app.schemas.contracts import EvidencePacket
 from app.datasets.evidence import EVIDENCE_ROOT
@@ -48,15 +49,33 @@ def asset(packet_id: PacketId, name: str) -> FileResponse:
         raise HTTPException(409,str(exc)) from exc
 
 
-@router.get("/{packet_id}/inspection")
-def inspection(packet_id: PacketId) -> dict:
-    evidence = packet(packet_id)
-    if not evidence.scene:
-        raise HTTPException(409, "Official scene not prepared")
-    from app.datasets.inspection import inspect_packet
+@router.get("/{packet_id}/inspection", response_model=dict)
+def inspection(packet_id: PacketId, request: Request, preview_only: bool = False) -> dict | Response:
+    from app.datasets.inspection import inspect_packet, scene_preview
     try:
-        return inspect_packet(packet_id, evidence.scene.manifest_sha256)
-    except ValueError as exc:
+        if not preview_only:
+            evidence = packet(packet_id)
+            if not evidence.scene:
+                raise HTTPException(409, "Official scene not prepared")
+            return inspect_packet(packet_id, evidence.scene.manifest_sha256)
+        if not (EVIDENCE_ROOT / packet_id / 'packet.json').is_file():
+            raise HTTPException(404, "Evidence packet not found")
+        # Recheck the preview's input versions before honoring a browser validator.
+        etag, body, compressed = scene_preview(packet_id)
+        headers = {'Cache-Control': 'private, no-cache', 'ETag': etag, 'Vary': 'Accept-Encoding'}
+        validators = request.headers.get('if-none-match', '').split(',')
+        if any(value.strip().removeprefix('W/') in {'*', etag[2:]} for value in validators):
+            return Response(status_code=304, headers=headers)
+        for value in request.headers.get('accept-encoding', '').split(','):
+            accepted = re.fullmatch(
+                r'gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?', value.strip(), re.I
+            )
+            if accepted and (accepted[1] is None or float(accepted[1]) > 0):
+                body = compressed
+                headers['Content-Encoding'] = 'gzip'
+                break
+        return Response(body, media_type='application/json', headers=headers)
+    except (ValueError, OSError, KeyError) as exc:
         raise HTTPException(409, str(exc)) from exc
 
 

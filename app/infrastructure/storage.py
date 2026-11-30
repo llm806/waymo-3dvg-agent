@@ -143,9 +143,7 @@ class RunStore:
                 '$.current_packet.contrast','$.current_packet.track','$.current_packet.views') FROM runs
                 WHERE NOT EXISTS(SELECT 1 FROM run_summaries s WHERE s.run_id=runs.run_id);
             """)
-            # Persist the small live projection in the same transaction as the
-            # authoritative snapshot. Historical attempts can be very large;
-            # progress/readiness must not parse them on every browser poll.
+            # Commit the polling summary with the authoritative snapshot.
             projection = live_summary_sql('NEW.snapshot').replace("'run_id',run_id", "'run_id',NEW.run_id")
             old_live = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='run_live_update'").fetchone()
             refresh_live = old_live is not None and 'human-approval-v1' not in old_live['sql']
@@ -173,8 +171,7 @@ class RunStore:
 
     @contextmanager
     def connect(self):
-        # sqlite3.connect would silently create an empty, schema-less database
-        # after runtime cleanup while an old server is still alive.
+        # Require the existing database so a stale server cannot recreate an empty one.
         if not self.path.parent.is_dir() or (self.initialized and not self.path.is_file()):
             raise RunStoreUnavailable("运行数据库目录已被移除，请重启后端服务以初始化空数据库。")
         db = sqlite3.connect(self.path, timeout=30)
@@ -203,8 +200,7 @@ class RunStore:
             return snapshot
 
     def save(self, run_id: str, owner: str, state: dict, kind: str, payload: dict) -> str:
-        # Serialize/hash outside the writer. Completed records carry their small
-        # deletion-reference index forward, avoiding another full legacy scan.
+        # Build the deletion-reference summary outside SQLite's write transaction.
         snapshot = json.dumps(state,allow_nan=False)
         cleanup = None
         if state.get('status') in {'calibration_hold','auto_pass','abstained','needs_evidence','blocked','paused','stopped'}:

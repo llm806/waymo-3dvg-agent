@@ -315,7 +315,7 @@ def exercise_manual_reviews(root, monkeypatch, scene_folder):
         patch.setattr('app.agent.batch.run_agent',run_agent)
         patch.setattr('app.agent.batch.load_packet',lambda pid:next(p for p in packets.values() if p.packet_id==pid))
         patch.setattr(routes,'manifest',lambda *args:(scene_folder/'scene.json',None))
-        patch.setattr(routes,'native_labels',lambda p,*args:({o.object_id:o for o in p.candidates},{}))
+        patch.setattr(routes,'read_display_labels',lambda reader,p,*args:({o.object_id:o for o in p.candidates},{},[]))
         try:
             job,_=service.create(BatchSpec(catalog_id=catalog['catalog_id'],prepare_only=False,
                 target_ids=[t['target_id'] for t in catalog['targets']],desired_count=5))

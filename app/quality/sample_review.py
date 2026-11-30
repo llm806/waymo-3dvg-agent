@@ -115,9 +115,7 @@ def validate_sample_identity(target, state, events=(), *, ordinal=None, item_pac
     """
     packet = state['current_packet']
     bound = (state.get('input_packet_id', state['packet_id']), target['timestamp'])
-    # Preparation can reject the catalog frame before a model run even exists.
-    # Its receipt binds the run's input packet to a frozen alternate frame;
-    # runtime source-view/frame events continue from that accepted input.
+    # The preparation receipt binds the initial frame before any runtime source switches.
     receipts = [e['payload'] for e in events if e['kind'] == 'preparation_source_reselected'
         and e['payload'].get('ordinal') == ordinal and e['payload'].get('packet_id') == bound[0]]
     if state.get('preparation_source_reselection'):

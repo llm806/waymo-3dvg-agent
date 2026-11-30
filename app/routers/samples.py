@@ -17,8 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.infrastructure.artifacts import checked_asset
 from app.schemas.contracts import EvidencePacket
 from app.datasets.evidence import ROOT
-from app.datasets.inspection import associate_camera_boxes, corners, sample_indices
-from app.datasets.correspondence import apply_recorded_point_links, verified_native_objects, official_projection_boxes
+from app.datasets.inspection import corners, sample_indices
+from app.datasets.correspondence import official_projection_boxes, read_display_labels
 from app.datasets.camera_view import camera_views
 from app.routers.dependencies import Id, mutation_origin
 from app.datasets.training import read_scene
@@ -31,8 +31,7 @@ from app.quality.sample_review import manually_approved, approval_binding, MANUA
 
 router = APIRouter(prefix='/api/batches', tags=['task samples'])
 REVIEW_KIND = 'sample_localization_confirmed'
-# Bump when presentation/binding rules change. Run/item/source-event triggers
-# invalidate individual durable rows even for edits that leave revision intact.
+# Bump for presentation or binding rule changes. Triggers invalidate individual rows.
 SAMPLE_PRESENTATION_VERSION = '4'
 
 
@@ -46,7 +45,6 @@ def fingerprint(value):
 
 def sample(store, job_id, ordinal, job=None, *, allow_previous=False, retry_failed_run_id=None):
     if job is None:
-        # Scene/image/review access needs one sample, never the whole batch.
         with store.runs.connect() as db:
             db.execute('BEGIN')
             header = db.execute('SELECT job_id,spec,status,created_at FROM batches WHERE job_id=?', (job_id,)).fetchone()
@@ -109,29 +107,6 @@ def recorded(job, ordinal, revision):
             and e['payload'].get('ordinal') == ordinal and e['payload'].get('revision') == revision]
 
 
-def native_labels(packet, root, scene, arrays):
-    """Read exact native labels and recheck every saved target image link."""
-    reader = WaymoReader(root / 'waymo_trainset')
-    components = packet.provenance.get('components', {})
-    required = ['lidar_box', 'camera_box', 'camera_to_lidar_box_association']
-    if packet.task.get('image_identity_policy') == 'official-projection-v1' or 'projected_lidar_box' in components:
-        required.append('projected_lidar_box')
-    for name in required:
-        expected = components.get(name)
-        if not expected:
-            raise ValueError('样本缺少原生真值框来源记录：' + name)
-        actual = reader.provenance(name, packet.context)
-        if (actual['file'], actual['sha256']) != (expected['file'], expected['sha256']):
-            raise ValueError('原生真值框来源已变化：' + name)
-    by_id = verified_native_objects(reader, packet)
-    boxes = associate_camera_boxes(
-        reader.rows('camera_box', packet.context, timestamp=packet.frame_timestamp_micros),
-        reader.rows('camera_to_lidar_box_association', packet.context, timestamp=packet.frame_timestamp_micros),
-        packet.target_object_id, packet.target.category)
-    return by_id, apply_recorded_point_links(boxes, packet, scene=scene, arrays=arrays, objects=list(by_id.values()),
-        projections=reader.rows('projected_lidar_box', packet.context, timestamp=packet.frame_timestamp_micros) if 'projected_lidar_box' in components else [])
-
-
 def manifest(packet, root):
     if not packet.scene:
         raise ValueError('该样本没有保存对应的点云与图像场景。')
@@ -179,8 +154,7 @@ def samples(job_id: Id, request: Request):
         legacy_format = cache_format + ':%'
         result, pending = [], []
         precheck_failed = 0
-        # One consistent read. A hit never selects the snapshot column; misses
-        # stream individually so cold reads do not retain hundreds of MB.
+        # Stream cache misses within one read snapshot to bound memory use.
         with store.runs.connect() as db:
             db.execute('BEGIN')
             header = db.execute('SELECT created_at,status,spec FROM batches WHERE job_id=?', (job_id,)).fetchone()
@@ -258,8 +232,7 @@ def samples(job_id: Id, request: Request):
                 elif item['status'] == 'needs_evidence' and (item['reason'] or '').startswith('precheck_'):
                     precheck_failed += 1
         if pending:
-            # Never upgrade a read transaction or overwrite a newer generation.
-            # Concurrent annotation/review/deletion may have invalidated any row.
+            # Publish only if concurrent annotation or review left the generation unchanged.
             with store.runs.connect() as db:
                 db.executemany('''UPDATE sample_presentations SET format=?,presentation=?
                     WHERE job_id=? AND ordinal=? AND generation=?''', pending)
@@ -331,12 +304,12 @@ def scene(job_id: Id, ordinal: int, request: Request, review: bool = False):
         job, item, state, packet, revision = sample(store, job_id, ordinal, allow_previous=True)
         path, _ = manifest(packet, root_for(request))
         scene, arrays = read_scene(path.parent)
-        by_id, camera_boxes = native_labels(packet, root_for(request), scene, arrays)
+        reader = WaymoReader(root_for(request) / 'waymo_trainset')
+        by_id, camera_boxes, projections = read_display_labels(reader, packet, scene, arrays)
         mapping = mapping_for(packet)
         labels = {oid: label for label, oid in mapping.items()}
         indices = sample_indices(np.arange(len(arrays['points'])), 22000)
-        reader = WaymoReader(root_for(request) / 'waymo_trainset')
-        projected = official_projection_boxes(reader.rows('projected_lidar_box', packet.context, timestamp=packet.frame_timestamp_micros) if 'projected_lidar_box' in packet.provenance.get('components', {}) else [],
+        projected = official_projection_boxes(projections,
             list(by_id.values()), {c.camera_name: (c.width, c.height) for c in scene.cameras})
         display_views = camera_views(path.parent, scene)
         cameras = []
@@ -562,7 +535,7 @@ def confirm(job_id: Id, ordinal: int, body: Confirm, request: Request):
                 raise ValueError('样本文本或场景版本已变化，请重新打开后检查。')
             path, _ = manifest(packet, root_for(request))
             source_scene, arrays = read_scene(path.parent)
-            native_labels(packet, root_for(request), source_scene, arrays)
+            read_display_labels(WaymoReader(root_for(request) / 'waymo_trainset'), packet, source_scene, arrays)
             mapping = mapping_for(packet)
             if body.selected_candidate_id not in mapping:
                 raise ValueError('所选物体不属于当前场景。')

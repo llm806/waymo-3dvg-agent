@@ -11,6 +11,7 @@ import re
 import sqlite3
 import stat
 import time
+from collections import defaultdict
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,8 +26,7 @@ TABLES = ('batches', 'batch_items', 'batch_events', 'runs', 'events', 'controls'
 
 
 def ids(value):
-    # Walk JSON values instead of serializing/scanning large numeric geometry
-    # inventories. References may also occur in dict keys and embedded paths.
+    # References may appear in dictionary keys or embedded paths.
     found, pending = set(), [value]
     while pending:
         item = pending.pop()
@@ -60,6 +60,57 @@ def run_parents(state):
             *state.get('observation_source_run_ids',[])) if parent}
 
 
+def _reachable_runs(roots, *links):
+    """Follow indexed run references without rescanning all snapshots."""
+    reached = set(roots)
+    pending = list(reached)
+    while pending:
+        run = pending.pop()
+        for edges in links:
+            for linked in edges.get(run, ()):
+                if linked not in reached:
+                    reached.add(linked)
+                    pending.append(linked)
+    return reached
+
+
+def _retained_history(jobs, selected, own_items, states, retained, parents, revision_methods, children):
+    """Transfer selected ancestors' accounting to surviving continuation tasks."""
+    items_by_job = defaultdict(list)
+    for item in own_items:
+        items_by_job[item['job_id']].append(item)
+    owned_by_job = defaultdict(set)
+    for run, state in states.items():
+        owned_by_job[state.get('batch_id')].add(run)
+    updates, protected, transferred = {}, {}, {}
+    for job in jobs.keys() - selected:
+        _, family = lineage_family(job, parents)
+        history = {ancestor: record for ancestor, record in retained.items() if ancestor in family}
+        for ancestor in selected & family:
+            if ancestor not in transferred:
+                items = items_by_job[ancestor]
+                owned = owned_by_job[ancestor]
+                linked = {item['run_id'] for item in items if item['run_id']}
+                counted = owned | {item['run_id'] for item in items if not item['reused'] and item['run_id']}
+                spec = json.loads(jobs[ancestor]['spec'])
+                method = jobs[ancestor]['method_sha256']
+                transferred[ancestor] = {
+                    'parent_job_id': parents.get(ancestor),
+                    'spec': {key: spec.get(key) for key in ('max_model_calls', 'desired_count')},
+                    'method_sha256': method,
+                    'method_sha256s': sorted(revision_methods.get(ancestor, set()) | {method}),
+                    'run_ids': sorted(_reachable_runs(linked | owned, children)),
+                    'model_calls_reserved': sum(
+                        states[run].get('model_calls_used', 0) for run in counted if run in states
+                    ),
+                }
+            history[ancestor] = transferred[ancestor]
+        protected.update(history)
+        if selected & family:
+            updates[job] = {'tasks': history}
+    return updates, protected
+
+
 class TaskCleaner:
     _manifest_cache = {}
     _confirmation_scopes = {}
@@ -91,8 +142,7 @@ class TaskCleaner:
                 continue
             if stat.S_ISLNK(attributes.st_mode) or getattr(attributes, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise ValueError('删除范围包含符号链接或目录联接，已停止以避免误删')
-        # abspath removes '..'; containment plus lstat of every component rules
-        # out escapes without repeating Windows realpath for every file.
+        # Check containment and reject links along the path before staging a deletion.
         return path
 
     def tree(self, path):
@@ -128,8 +178,7 @@ class TaskCleaner:
                 'snapshot_sha256': hashlib.sha256(raw.encode()).hexdigest()}
 
     def flush_cache(self):
-        # Derived rows only, generation-checked and written in small independent
-        # transactions. Never upgrade the long planning read into a writer.
+        # Write generation-checked cache rows separately from the planning snapshot.
         for start in range(0, len(self.cache_updates), 100):
             with self.runs.connect() as db:
                 db.executemany('UPDATE run_cleanup_cache SET metadata=? WHERE run_id=? AND generation=?',
@@ -165,8 +214,7 @@ class TaskCleaner:
                             continue
                         raw = path.read_text(encoding='utf-8')
                         value = json.loads(raw)
-                        # Only identity and transitive references participate
-                        # in deletion. Do not retain huge predicate inventories.
+                        # Retain identity and references for deletion planning.
                         result[child.name] = {'context': value.get('context'),
                             'target_object_id': value.get('target_object_id'),
                             'frame_timestamp_micros': value.get('frame_timestamp_micros'),
@@ -249,8 +297,7 @@ class TaskCleaner:
         active_contexts = {item['target'].get('context') for item in other_items if item['job_id'] in active_jobs}
         active_contexts |= {row['context'] for row in active_runs}
         active_contexts.discard(None)
-        # An unused retry references its source; it does not own that source.
-        # A live surviving source task already protects its entire ledger/assets.
+        # A surviving source task protects its own ledger and assets.
         external_retry_sources = set()
         for item in own_items:
             source = item['target'].get('retry_authorization',{}).get('source_run_id')
@@ -264,13 +311,9 @@ class TaskCleaner:
                 for r in own_items)
             or any(db.execute("SELECT 1 FROM runs WHERE json_extract(snapshot,'$.batch_id')=? LIMIT 1",
                 (job,)).fetchone() for job in selected))
-        # A pending candidate does not own a reusable scene cache. Deleting an
-        # unprocessed task needs no global artifact scan. The last-task sweep
-        # still inspects legacy orphan recovery chains, as before.
+        # Skip global scans for unprocessed tasks unless this is the last-task sweep.
         inspect_assets = has_evidence or not (jobs.keys() - selected)
         metadata_only = not inspect_assets
-        # Do not turn removal of a never-executed queue row into shared GC.
-        # Retain all shared methods, reports, logs, scenes and evidence.
         defer_shared = defer_shared or metadata_only
         rows['runs'] = []
         generations = {r['run_id']:r['generation'] for r in db.execute('SELECT run_id,generation FROM run_cleanup_cache')}
@@ -292,53 +335,34 @@ class TaskCleaner:
         frames = {(c, t) for c, _, t in targets}
         other_frames = {(c, t) for c, _, t in other_targets}
         states = {r['run_id']: r for r in rows['runs']}
+        # Candidate deletion follows children. Protection follows parents.
+        children = defaultdict(set)
+        for rid, state in states.items():
+            for parent in state['parents']:
+                children[parent].add(rid)
+        run_ancestors = {rid: set(state['parents']) & states.keys() for rid, state in states.items()}
         candidates = {r['run_id'] for r in own_items if r['run_id']} | {rid for rid, s in states.items() if s.get('batch_id') in selected}
-        # A pending retry can own a historical reference before its next child
-        # exists. Release that history only after its original task is gone.
+        # Pending retries may hold historical runs after their source task is deleted.
         retry_sources = {r['target'].get('retry_authorization',{}).get('source_run_id') for r in own_items}
         candidates |= {rid for rid in retry_sources if rid in states
             and states[rid].get('batch_id') and states[rid]['batch_id'] not in jobs}
         candidates |= {rid for job, record in retained.items() if job in selected_family for rid in record['run_ids'] if rid in states}
-        # Remove only selected task headers. Transfer the minimum immutable
-        # accounting and run references to surviving members of each family.
-        # Full model traces stay in their original run folders, without copying.
-        history_updates, protected_history, surviving_related = {}, {}, set()
-        for job in jobs.keys() - selected:
-            _, family = lineage_family(job, parents)
-            history = {ancestor: record for ancestor, record in retained.items() if ancestor in family}
-            for ancestor in selected & family:
-                linked = {r['run_id'] for r in own_items if r['job_id'] == ancestor and r['run_id']}
-                owned = {rid for rid, s in states.items() if s.get('batch_id') == ancestor}
-                run_ids = linked | owned
-                while True:
-                    expanded = run_ids | {rid for rid, s in states.items() if set(s['parents']) & run_ids}
-                    if expanded == run_ids:
-                        break
-                    run_ids = expanded
-                counted = owned | {r['run_id'] for r in own_items if r['job_id'] == ancestor and not r['reused'] and r['run_id']}
-                spec = json.loads(jobs[ancestor]['spec'])
-                history[ancestor] = {'parent_job_id': parents.get(ancestor),
-                    'spec': {key: spec.get(key) for key in ('max_model_calls', 'desired_count')},
-                    'method_sha256': jobs[ancestor]['method_sha256'],
-                    'method_sha256s': sorted(revision_methods.get(ancestor,set()) | {jobs[ancestor]['method_sha256']}),
-                    'run_ids': sorted(run_ids),
-                    'model_calls_reserved': sum(states[rid].get('model_calls_used', 0) for rid in counted if rid in states)}
-            protected_history.update(history)
-            if selected & family:
-                history_updates[job] = {'tasks': history}
-                surviving_related.add(job)
+        # Transfer only the accounting and references needed by surviving tasks.
+        history_updates, protected_history = _retained_history(
+            jobs, selected, own_items, states, retained, parents, revision_methods, children)
         if not (jobs.keys() - selected):
-            # Repair legacy recoveries whose task was already deleted. Ordinary
-            # standalone annotations are not orphan recoveries and stay intact.
+            # Sweep broken recovery chains while preserving standalone runs.
             candidates |= {rid for rid, s in states.items()
                            if any(parent not in states for parent in s['parents'])}
-        while True:
-            released_sources={source for rid in candidates for source in states.get(rid,{}).get('observation_sources',[])
-                if source in states and states[source].get('batch_id') and states[source]['batch_id'] not in jobs}
-            expanded = candidates | released_sources | {rid for rid, s in states.items() if set(s['parents']) & candidates}
-            if candidates == expanded:
-                break
-            candidates = expanded
+        orphaned_observations = {
+            rid: {
+                source for source in state.get('observation_sources', [])
+                if source in states and states[source].get('batch_id') and states[source]['batch_id'] not in jobs
+            }
+            for rid, state in states.items()
+            if state.get('observation_sources')
+        }
+        candidates = _reachable_runs(candidates, children, orphaned_observations)
         cohorts = {r['cohort_id']: {**r, 'spec': json.loads(r['spec']), 'frozen': json.loads(r['frozen']),
                                   'report': json.loads(r['report']) if r['report'] else None} for r in rows.get('audit_cohorts', [])}
         removed_cohorts = {cid for cid, c in cohorts.items() if c['spec'].get('job_id') in selected}
@@ -349,12 +373,7 @@ class TaskCleaner:
         for cid, c in cohorts.items():
             if cid not in removed_cohorts:
                 keep_roots |= ids(c) & states.keys()
-        kept_runs = (states.keys() - candidates) | keep_roots
-        while True:
-            expanded = kept_runs | {parent for rid in kept_runs if rid in states for parent in states[rid]['parents'] if parent in states}
-            if kept_runs == expanded:
-                break
-            kept_runs = expanded
+        kept_runs = _reachable_runs((states.keys() - candidates) | keep_roots, run_ancestors)
         removed_runs = candidates - kept_runs
         releases = {r['release_id']: json.loads(r['manifest']) for r in rows.get('label_releases', [])}
         removed_reports = {digest(cohorts[c]['report']) for c in removed_cohorts if cohorts[c]['report']}
@@ -374,8 +393,7 @@ class TaskCleaner:
                             *[c for cid, c in cohorts.items() if cid not in removed_cohorts],
                             *[v for rid, v in releases.items() if rid not in removed_releases]]
         self.report(stage='assets', message='正在核对独占资源', completed=0, total=0)
-        # Active workers protect the entire shared cache. Reading every huge
-        # packet just to retain all of them adds no deletion safety.
+        # Active workers can publish shared assets, so defer scanning those pools.
         inspect_shared = inspect_assets and not defer_shared
         packets = self.pool('evidence', 'packet.json') if inspect_shared else {}
         scenes = self.pool('scenes', 'scene.json') if inspect_shared else {}
@@ -385,8 +403,7 @@ class TaskCleaner:
         if not (jobs.keys() - selected):
             packet_candidates |= packets.keys()  # Sweep unreferenced shared caches at the last task.
         protected |= {pid for pid, p in packets.items() if target_key(p) in other_targets}
-        # The separate converter also publishes shared JSON indexes. Leave
-        # those caches/indexes intact while any worker can be publishing them.
+        # The converter can also publish the shared indexes.
         if active_jobs or active_runs:
             protected |= packets.keys() | scenes.keys()
         removed_packets = packet_candidates - protected
@@ -496,7 +513,7 @@ class TaskCleaner:
             self.report(stage='paths',message='正在检查待删文件与目录',completed=index-1,total=len(path_list))
             self.tree(path)
             self.report(completed=index,total=len(path_list))
-        summary = {'tasks': len(selected), 'following_tasks': 0, 'retained_tasks': len(surviving_related), 'runs': len(removed_runs),
+        summary = {'tasks': len(selected), 'following_tasks': 0, 'retained_tasks': len(history_updates), 'runs': len(removed_runs),
                    'model_calls': sum(states[r].get('model_calls_used', 0) for r in removed_runs if r in states),
                    'cohorts': len(removed_cohorts), 'releases': len(removed_releases),
                    'evidence': len(removed_packets), 'scenes': len(removed_scenes)}
@@ -510,8 +527,7 @@ class TaskCleaner:
         revisions = {name: [tuple(db.execute('SELECT COUNT(*),MAX(rowid) FROM ' + name +
             ' WHERE ' + column + '=?', (key,)).fetchone()) for key in sorted(values)]
             for name, column, values in (('batch_events', 'job_id', selected), ('events', 'run_id', removed_runs))}
-        # Bind frozen selected data and the actual removal/transfer scope, not
-        # unrelated snapshots, global event counts or append-only log contents.
+        # Bind confirmation to the selected rows and the scope shown to the user.
         selected_run_ids = {item['run_id'] for item in own_items if item['run_id']}
         public['token'] = digest([defer_shared,[row for row in rows['batches'] if row['job_id'] in selected], own_items, draft_studies,
             [state for state in rows['runs'] if state['batch_id'] in selected or state['run_id'] in selected_run_ids],
@@ -522,8 +538,7 @@ class TaskCleaner:
             {sid: scenes[sid] for sid in sorted(removed_scenes | (own_refs & scenes.keys()))},
             {key: sorted(value) for key, value in removal.items()}, history_updates,
             sorted(str(path.relative_to(self.runtime)) for path in paths if path != self.annotation/'index.json')])
-        # Pending/not-needed catalog rows were never processed by this task.
-        # Preserve only native track identities; no text or large assets needed.
+        # Candidate exclusions persist by native track identity.
         from app.agent.selection import attempted_item
         pool_keys = {(r['target']['context'], r['target']['object_id']) for r in own_items
                      if r['target'].get('status') == 'selected' and attempted_item(r)}
@@ -577,9 +592,7 @@ class TaskCleaner:
                 previous = set(frozen['states'].get(run,{}).get('references',[]))
                 if (set(current['references']) - previous) & frozen['deleted_ids']:
                     raise ValueError(invalid)
-        # New run/packet links or frame selections in surviving tasks must not
-        # acquire a resource that is about to be removed. Status/lease/progress
-        # changes unrelated to this scope are deliberately ignored.
+        # Recheck surviving references added after the deletion preview.
         for row in db.execute('''SELECT job_id,run_id,packet_id,
                 json_extract(target,'$.context') AS context,
                 json_extract(target,'$.timestamp') AS timestamp FROM batch_items'''):
@@ -708,8 +721,7 @@ class TaskCleaner:
             pending = self.recover()
             if requested and not exists:
                 return {'deleted_job_ids':requested,'cleanup_pending':pending}
-            # All full scans and filesystem validation run in a read snapshot.
-            # WAL writers can save model responses and renew their leases here.
+            # The read snapshot allows model saves and lease renewals during planning.
             with self.runs.connect() as db:
                 db.execute('BEGIN')
                 preserve_shared = self._confirmation_scopes.get((str(self.runs.path),token))
@@ -732,8 +744,7 @@ class TaskCleaner:
                     path = self.safe(self.runtime/entry['path'])
                     backup = journal/'files'/str(entry['index'])
                     backup.parent.mkdir(parents=True,exist_ok=True)
-                    # Only the last idle-task deletion rewrites shared logs.
-                    # Protect that brief file publication, not the full scan.
+                    # Refilter the staged log under lock to include records appended since planning.
                     if path in rewrites and path.is_relative_to(self.annotation/'logs'):
                         with diagnostic_maintenance(self.annotation):
                             path.replace(backup)
@@ -745,8 +756,7 @@ class TaskCleaner:
                     self.report(completed=index,total=len(entries))
                 self.report(stage='committing',message='正在提交任务删除记录',completed=0,total=0)
                 with self.runs.connect() as db:
-                    # Erasing freed payload pages is not required for logical
-                    # deletion; doing it here made large removals monopolize WAL.
+                    # Skip freed-page scrubbing to keep the WAL write transaction brief.
                     db.execute('PRAGMA secure_delete=OFF')
                     db.execute('BEGIN IMMEDIATE')
                     started = time.monotonic()

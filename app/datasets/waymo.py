@@ -118,9 +118,7 @@ class WaymoReader:
         if camera is not None:
             filters = filters & (ds.field(V) == camera)
         if timestamp is not None and component == 'camera_image':
-            # One frame contains the five camera rows. Decoding the same
-            # Parquet row group separately for every camera repeats expensive
-            # image-byte decoding. Retain just one frame per metadata reader.
+            # Decode the frame's camera rows once per reader, then select the requested camera.
             stat = path.stat()
             key = (path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, context, timestamp)
             if self._image_frame is None or self._image_frame[0] != key:
@@ -184,9 +182,7 @@ class WaymoReader:
         if self._source_stats.get(path) != marker:
             self._cache.pop((component, context), None)
             self._source_stats[path] = marker
-        # Only the small immutable fingerprint tuples are shared across reader
-        # threads. Coalesce hashing and bounded eviction; image/row caches are
-        # private. Each reader still checks the actual file marker above.
+        # Share fingerprints across readers. Decoded rows remain local to each reader.
         with self._source_lock:
             cached = self._source_provenance.get(path)
             if cached is None or cached[0] != marker:

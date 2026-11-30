@@ -16,11 +16,14 @@ def points_inside_box(xyz: np.ndarray, box: NativeBox, tolerance_m: float = 0.01
     return inside_oriented_box(xyz, box.center_m, box.size_m, box.heading_rad, tolerance_m)
 
 
-def read_scene(folder: Path, *, verify_hashes: bool = True,
-               camera_ids: set[int] | None = None) -> tuple[SceneManifest, dict[str, np.ndarray]]:
+def read_scene(
+    folder: Path, *, verify_hashes: bool = True, camera_ids: set[int] | None = None
+) -> tuple[SceneManifest, dict[str, np.ndarray]]:
     scene = SceneManifest.model_validate_json((folder / "scene.json").read_text(encoding="utf-8"))
+
     def resolve(ref):
         return checked_asset(folder, ref.path, ref.sha256) if verify_hashes else asset_path(folder, ref.path)
+
     points_file = resolve(scene.points)
     resolve(scene.calibration)
     if camera_ids is not None and not camera_ids <= {c.camera_name for c in scene.cameras}:
@@ -39,13 +42,26 @@ def read_scene(folder: Path, *, verify_hashes: bool = True,
     if set(arrays) != required:
         raise ValueError("Point cloud arrays do not match the conversion protocol")
     count = scene.point_count
-    shapes = {"points": (count, 6), "laser_id": (count,), "return_id": (count,),
-              "range_image_pixel": (count, 2), "camera_projection": (count, 6), "nlz": (count,)}
+    # Every array uses the same point-row order, including both camera projection slots.
+    shapes = {
+        "points": (count, 6),
+        "laser_id": (count,),
+        "return_id": (count,),
+        "range_image_pixel": (count, 2),
+        "camera_projection": (count, 6),
+        "nlz": (count,),
+    }
     for name, shape in shapes.items():
         if arrays[name].shape != shape or not np.isfinite(arrays[name]).all():
             raise ValueError("Invalid array shape or non-finite values: " + name)
-    dtypes = {"points": np.float32, "laser_id": np.uint8, "return_id": np.uint8,
-              "range_image_pixel": np.int32, "camera_projection": np.int32, "nlz": np.int8}
+    dtypes = {
+        "points": np.float32,
+        "laser_id": np.uint8,
+        "return_id": np.uint8,
+        "range_image_pixel": np.int32,
+        "camera_projection": np.int32,
+        "nlz": np.int8,
+    }
     if any(arrays[name].dtype != dtype for name, dtype in dtypes.items()):
         raise ValueError("Point cloud array dtypes do not match the official conversion protocol")
     if arrays["points"].dtype != np.float32 or np.any(arrays["points"][:, 5] <= 0):
