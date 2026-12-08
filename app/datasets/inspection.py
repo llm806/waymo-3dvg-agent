@@ -14,9 +14,9 @@ import json
 import numpy as np
 
 from app.infrastructure.artifacts import asset_path, checked_asset
-from app.agent.console import load_packet
 from app.datasets.evidence import EVIDENCE_ROOT, ROOT
-from app.quality.geometry import inside_oriented_box
+from app.datasets.evidence_store import load_packet, packet_path
+from app.quality.geometry import BoxPointIndex, inside_oriented_box
 from app.datasets.training import read_scene
 from app.datasets.waymo import CAMERAS, CATEGORIES, O, P, V, WaymoReader
 from app.schemas.training_contracts import SceneManifest
@@ -31,9 +31,10 @@ def _file_marker(path):
 
 def _preview_revision(packet_id):
     # A preview depends on both scene assets and the raw labels that bind them.
-    packet_path = asset_path(EVIDENCE_ROOT, f'{packet_id}/packet.json')
-    packet_marker = _file_marker(packet_path)
-    packet = load_packet(packet_id)
+    path = packet_path(packet_id, root=EVIDENCE_ROOT)
+    path = asset_path(EVIDENCE_ROOT, path.relative_to(EVIDENCE_ROOT).as_posix())
+    packet_marker = _file_marker(path)
+    packet = load_packet(packet_id, root=EVIDENCE_ROOT)
     if not packet.scene:
         raise ValueError('Official scene not prepared')
     manifest_path = asset_path(ROOT, packet.scene.manifest_path)
@@ -48,7 +49,7 @@ def _preview_revision(packet_id):
         reader.path(name, packet.context).resolve()
         for name in display_label_components(packet, require_projection=True)
     ]
-    if packet_marker != _file_marker(packet_path) or manifest_marker != _file_marker(manifest_path):
+    if packet_marker != _file_marker(path) or manifest_marker != _file_marker(manifest_path):
         raise ValueError('Scene or evidence changed while loading the preview')
     return packet.scene.manifest_sha256, (packet_marker, manifest_marker, *map(_file_marker, assets + sources))
 
@@ -98,10 +99,11 @@ def corners(box):
 
 def scene_objects(packet, xyz, reader, projections):
     """Frame-local observability; suitability is not a text quality certificate."""
-    from app.quality.contrast import POLICY, contrast_plan
+    from app.quality.contrast import contrast_plan
     from collections import Counter
     from app.datasets.waymo import clip_projection
     calibrations = {r[V]: r for r in reader.metadata_rows('camera_calibration', packet.context)}
+    point_index = BoxPointIndex(xyz)
     result = []
     projection_counts = Counter((row[O], row[V]) for row in projections)
     for obj in packet.candidates:
@@ -123,7 +125,7 @@ def scene_objects(packet, xyz, reader, projections):
             )
             if bounded:
                 views[str(row[V])] = list(bounded)
-        count = int(inside_oriented_box(xyz, obj.center_m, obj.size_m, obj.heading_rad).sum())
+        count = int(point_index.inside(obj.center_m, obj.size_m, obj.heading_rad).sum())
         observable = obj.category != 'unknown' and count > 0 and bool(views)
         plan = contrast_plan(packet.candidates, obj.object_id, packet.predicates)
         result.append({'object_id':obj.object_id,'category':obj.category,'center_m':obj.center_m,
@@ -183,7 +185,7 @@ def pixel_views(packet, scene, xyz, projection, inside, target_boxes):
 # Retain cache_clear for diagnostics/tests, but re-verify every live read.
 @lru_cache(maxsize=0)
 def inspect_packet(packet_id: str, manifest_hash: str, *, preview_only: bool = False) -> dict:
-    packet = load_packet(packet_id)
+    packet = load_packet(packet_id, root=EVIDENCE_ROOT)
     if not packet.scene or packet.scene.manifest_sha256 != manifest_hash:
         raise ValueError("Scene manifest mismatch")
     path = checked_asset(ROOT, packet.scene.manifest_path, manifest_hash)

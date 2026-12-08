@@ -19,10 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.agent.agent_runtime import run_agent
 from app.infrastructure.artifacts import file_sha256, atomic_json
 from app.datasets.catalog import load_catalog, catalog_digest
-from app.agent.console import load_packet
 from app.datasets.evidence import ROOT
+from app.datasets.evidence_store import load_packet, register_packet
 from app.infrastructure.diagnostics import diagnostic_event
-from app.datasets.preparation import TargetPreparer, register_packet
+from app.datasets.preparation import TargetPreparer
 from app.quality.relations import expand_relations
 from app.infrastructure.storage import RunBusy
 from app.agent.selection import attempted_item, diverse_candidate_order, passed_description, usable_description, unavailable_target_keys
@@ -894,6 +894,7 @@ class BatchService:
         loaded = getattr(self, 'loaded_method_sha256', None)
         if loaded is not None and loaded != method_fingerprint():
             raise ValueError('后端运行期间代码已更新，请先重启后端服务，再继续标注；已有样本和累计额度保持不变。')
+        return loaded
 
     def create(self, spec, *, continuation=None):
         self.ensure_loaded_code()
@@ -1171,10 +1172,10 @@ class BatchService:
         if detail['executor_active'] or detail['status'] not in {'ready','paused','stopped','running','blocked','completed','queued'}:
             return None
         try:
-            self.ensure_loaded_code()
+            loaded_method = self.ensure_loaded_code()
         except ValueError as exc:
             return {'mode':'unavailable', 'reason':'backend_restart_required', 'message':str(exc)}
-        if detail['method_sha256'] != method_fingerprint():
+        if detail['method_sha256'] != (loaded_method or method_fingerprint()):
             return {'mode': 'recover', 'reason': 'code_changed',
                     'message': '系统已更新。继续时将保留已完成标注，清理中断进度，并在原任务中处理剩余数量。'}
         provider = detail['spec'].get('provider')

@@ -7,7 +7,6 @@ import shutil
 import sqlite3
 import os
 import subprocess
-import time
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +19,9 @@ from app.agent.batch import BatchService, method_fingerprint
 from app.quality.research import ResearchStore
 from app.infrastructure.storage import RunStoreUnavailable
 from app.infrastructure.diagnostics import diagnostic_event
+from app.infrastructure.http_diagnostics import (
+    install_http_diagnostics, log_request_error, quiet_routine_access,
+)
 from app.routers.samples import router as sample_review_router
 from app.datasets.export_jobs import ExportJobs
 from app.infrastructure.deletion_operations import DeletionOperations
@@ -76,7 +78,8 @@ async def lifespan(app: FastAPI):
     recovery = asyncio.create_task(recover_batches(app.state.batches, app.state.exports))
     tunnel = start_public_tunnel()
     try:
-        yield
+        with quiet_routine_access():
+            yield
     finally:
         recovery.cancel()
         if tunnel is not None:
@@ -104,42 +107,24 @@ app.include_router(research.router)
 app.include_router(system.router)
 
 
-@app.middleware("http")
-async def request_diagnostics(request, call_next):
-    started = time.monotonic()
-    try:
-        response = await call_next(request)
-    except Exception as exc:
-        diagnostic_event(LOG_ROOT, "request_failed", level="ERROR", exception=exc,
-                         method=request.method, path=request.url.path)
-        raise
-    # Keep routine polling quiet, but retain slow reads for real service latency
-    # analysis. This measures time to response headers, not streaming downloads.
-    # No query strings, bodies, headers or credentials.
-    elapsed = time.monotonic() - started
-    slow_read = request.method == 'GET' and elapsed >= 1.0
-    if request.url.path.startswith("/api/") and (request.method != "GET" or response.status_code >= 400 or slow_read):
-        diagnostic_event(LOG_ROOT, "api_request", method=request.method,
-                         path=getattr(request.scope.get('route'), 'path', request.url.path),
-                         status=response.status_code, elapsed_seconds=round(elapsed, 3), slow_read=slow_read)
-    return response
+install_http_diagnostics(app, LOG_ROOT)
 
 
 @app.exception_handler(RunStoreUnavailable)
 async def store_unavailable(request, exc):
-    diagnostic_event(LOG_ROOT, "store_unavailable", level="ERROR", exception=exc, path=request.url.path)
+    log_request_error(LOG_ROOT, request, "store_unavailable", exc)
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 @app.exception_handler(json.JSONDecodeError)
 async def corrupt_artifact(request, exc):
-    diagnostic_event(LOG_ROOT, "artifact_json_invalid", level="ERROR", exception=exc, path=request.url.path)
+    log_request_error(LOG_ROOT, request, "artifact_json_invalid", exc)
     return JSONResponse(status_code=409,content={'detail':'已保存的 JSON 数据不完整或损坏，已停止读取；请检查本地记录，不会将其当作有效结果。','code':'artifact_json_invalid'})
 
 
 @app.exception_handler(sqlite3.Error)
 async def database_unavailable(request, exc):
-    diagnostic_event(LOG_ROOT, "database_unavailable", level="ERROR", exception=exc, path=request.url.path)
+    log_request_error(LOG_ROOT, request, "database_unavailable", exc)
     return JSONResponse(status_code=503,content={'detail':'运行数据库暂时无法读取，请检查本地服务与数据库。','code':'run_database_unavailable'})
 
 

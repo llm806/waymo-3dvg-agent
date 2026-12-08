@@ -28,6 +28,7 @@ from app.infrastructure.storage import RunBusy, RunStoreUnavailable
 
 SETTLED = {'excluded', 'prepared', 'calibration_hold', 'abstained', 'needs_evidence',
     'failed', 'budget_skipped', 'reused', 'not_needed'}
+PREPARATION_LOG_INTERVAL = 30
 
 
 class FrameAffinityQueue:
@@ -526,9 +527,10 @@ class BatchExecution:
             self.store.update(self.job, 'preparation_started', {'ordinal': ordinal, 'target_id': target['target_id']},
                 ordinal=ordinal, item_status='preparing')
             started, last_stage = time.monotonic(), None
+            next_log = PREPARATION_LOG_INTERVAL
 
             def heartbeat(stage=None):
-                nonlocal last_stage
+                nonlocal last_stage, next_log
                 self.renew_executor()
                 if stage and stage != last_stage:
                     if performance:
@@ -537,7 +539,12 @@ class BatchExecution:
                     payload = {'ordinal': ordinal, 'stage': stage,
                         'elapsed_seconds': round(time.monotonic() - started, 3)}
                     self.store.update(self.job, 'preparation_progress', payload)
-                    diagnostic_event(self.worker.root, 'preparation_progress', job_id=self.job, **payload)
+                # Keep every stage in the task history. Summarize long preparations in the shared log.
+                elapsed = time.monotonic() - started
+                if last_stage and elapsed >= next_log:
+                    diagnostic_event(self.worker.root, 'preparation_progress', job_id=self.job,
+                        ordinal=ordinal, stage=last_stage, elapsed_seconds=round(elapsed, 3))
+                    next_log = elapsed + PREPARATION_LOG_INTERVAL
 
             try:
                 log_path = self.worker.root / 'batches' / self.job / str(ordinal) / 'preparation.log'

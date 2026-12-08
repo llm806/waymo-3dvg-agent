@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import traceback
 import time
@@ -15,6 +16,28 @@ from uuid import uuid4
 
 
 _lock = threading.Lock()
+_warning_lock = threading.Lock()
+_next_warning_at = float('-inf')
+
+
+def _warn_log_failure(error):
+    global _next_warning_at
+    with _warning_lock:
+        now = time.monotonic()
+        if now < _next_warning_at:
+            return
+        _next_warning_at = now + 60
+    try:
+        logging.getLogger('waymo.diagnostics').warning('Diagnostic log unavailable (%s)', type(error).__name__)
+    except Exception:
+        # A fallback handler can fail too. Telemetry cannot replace the business outcome.
+        pass
+
+
+class _DiagnosticFileHandler(RotatingFileHandler):
+    def handleError(self, record):
+        # The default handler prints the entire record to stderr after an I/O failure.
+        _warn_log_failure(sys.exception())
 
 
 class PerformanceLog:
@@ -44,10 +67,9 @@ class PerformanceLog:
                 **self.identity, **fields}
             with self.path.open('a', encoding='utf-8') as stream:
                 stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
-        except OSError:
-            # Telemetry must not turn a saved response into an unknown outcome.
-            # The summary command reports missing/incomplete logs explicitly.
+        except (OSError, ValueError, TypeError) as exc:
             self.unavailable = True
+            _warn_log_failure(exc)
 
     def _end_phase(self, outcome):
         if self.current is not None:
@@ -112,13 +134,20 @@ def diagnostic_maintenance(root):
 
 
 def diagnostic_event(root: Path, event: str, *, level="INFO", exception=None, **fields):
+    try:
+        _write_diagnostic_event(root, event, level, exception, fields)
+    except Exception as exc:
+        _warn_log_failure(exc)
+
+
+def _write_diagnostic_event(root, event, level, exception, fields):
     path = root / "logs" / "application.jsonl"
     logger = logging.getLogger("waymo.diagnostics." + str(path.resolve()))
     with _lock:
         if not logger.handlers:
             path.parent.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3,
-                                          encoding="utf-8", delay=True)
+            handler = _DiagnosticFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=3,
+                                            encoding="utf-8", delay=True)
             handler.setFormatter(logging.Formatter("%(message)s"))
             logger.addHandler(handler)
             logger.setLevel(logging.INFO)

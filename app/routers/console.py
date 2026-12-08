@@ -5,9 +5,9 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.routers.dependencies import Control, Id, mutation_origin
-from app.agent.console import call_details, load_packet
+from app.agent.console import call_details
 from app.infrastructure.storage import RunBusy
-from app.datasets.evidence import EVIDENCE_ROOT
+from app.datasets.evidence_store import load_packet, read_evidence_index
 import json
 
 router = APIRouter(prefix="/api/console", tags=["console"])
@@ -33,14 +33,14 @@ def index(request: Request) -> dict:
         if state.get("provider_scope") == "real-model":
             packet_id = state["packet_id"]
             usage[packet_id] = usage.get(packet_id, 0) + state.get("model_calls_used", 0)
-    path = EVIDENCE_ROOT / "index.json"
-    if path.exists():
+    packets = read_evidence_index()["packets"]
+    if packets:
         totals = {}
         for s in runs:
             if s.get("provider_scope") == "real-model":
                 key = worker.store.target_key(s)
                 totals[key] = totals.get(key, 0) + s.get("model_calls_used", 0)
-        for p in json.loads(path.read_text(encoding="utf-8"))["packets"]:
+        for p in packets:
             usage[p["packet_id"]] = totals.get((p["context"], p["object_id"]), usage.get(p["packet_id"], 0))
     active = worker.active or next((s["run_id"] for s in runs if s.get("status") == "running"
                                    and worker.store.executor_active(s["run_id"])), None)

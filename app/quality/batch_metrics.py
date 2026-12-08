@@ -18,7 +18,7 @@ def distribution(values):
             'p50': percentile(.5) if values else None, 'p95': percentile(.95) if values else None}
 
 
-def task_metrics(batch, states, cost_states, calls, audits):
+def task_metrics(batch, states, cost_states, calls, audits, *, evaluation=None):
     """One track per queue item; exclude reuse from new-label speed/cost yields."""
     by_run = {s['run_id']: s for s in states}
     eligible = [i for i in batch['items'] if i['target']['status'] == 'selected']
@@ -37,8 +37,10 @@ def task_metrics(batch, states, cost_states, calls, audits):
     n_pass, n_new, n_text = len(accepted), len(produced), sum(text(i) for i in attempted)
     n_automatic=sum(passed_description(by_run.get(i.get('run_id'),{})) for i in accepted)
     n_human=sum(manually_approved(by_run.get(i.get('run_id'),{})) for i in accepted)
-    evaluation = summarize(cost_states)
+    if evaluation is None:
+        evaluation = summarize(cost_states)
     usage = [c.get('usage') or {} for c in calls]
+    tokens = sum(u.get('total_tokens', 0) or 0 for u in usage)
     tokens_complete = (len(calls) == batch['model_calls_reserved'] and all(
         c.get('remote_outcome') == 'not_sent' or type(u.get('total_tokens')) is int for c, u in zip(calls, usage)))
     seconds_complete = len(calls) == batch['model_calls_reserved'] and all(c.get('elapsed_seconds') is not None for c in calls)
@@ -71,11 +73,11 @@ def task_metrics(batch, states, cost_states, calls, audits):
                   'new_passes_per_active_hour': n_new * 3600 / active if active else None,
                   'new_passes_per_wall_hour': n_new * 3600 / wall if wall else None},
         'cost': {'model_calls': len(calls), 'reserved_model_calls': batch['model_calls_reserved'],
-                 'tokens': sum(u.get('total_tokens', 0) or 0 for u in usage), 'tokens_complete': tokens_complete,
+                 'tokens': tokens, 'tokens_complete': tokens_complete,
                  'model_seconds': sum(c.get('elapsed_seconds', 0) or 0 for c in calls), 'model_seconds_complete': seconds_complete,
                  'calls_per_processed_target': rate(batch['model_calls_reserved'], len(attempted)),
                  'calls_per_new_pass': rate(batch['model_calls_reserved'], n_new),
-                 'tokens_per_new_pass': sum(u.get('total_tokens', 0) or 0 for u in usage) / n_new if tokens_complete and n_new else None,
+                 'tokens_per_new_pass': tokens / n_new if tokens_complete and n_new else None,
                  'outcomes': dict(Counter(c['status'] for c in calls)),
                  'successful_responses': sum(c['status'] == 'completed' for c in calls),
                  'known_not_sent': sum(c.get('remote_outcome') == 'not_sent' for c in calls),

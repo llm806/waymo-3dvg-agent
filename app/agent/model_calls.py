@@ -344,12 +344,13 @@ def isolated_request_failure(failure):
         and not any(failure.get(k) for k in ('response_id', 'stream_chunk_count', 'answer')))
 
 
-def saved_call_diagnostic(folder):
-    """Read historical evidence; derived diagnoses never overwrite the original."""
-    result_file = folder / "result.json"
-    if not result_file.exists():
-        return {}
-    result = json.loads(result_file.read_text(encoding="utf-8"))
+def saved_call_diagnostic(folder: Path, *, result: dict | None = None) -> dict:
+    """Derive diagnostics from the supplied result or read it once from disk."""
+    if result is None:
+        result_file = folder / "result.json"
+        if not result_file.exists():
+            return {}
+        result = json.loads(result_file.read_text(encoding="utf-8"))
     detail = {k: result[k] for k in ("http_status", "provider_error_code", "provider_diagnosis", "provider_parameter",
         "finish_reason", "failure_reason", "error_type", "network_diagnosis", "network_failure_kind",
         "remote_outcome", "retryable", "network_error_types", "os_error_codes", "validation_errors",

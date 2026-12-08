@@ -1,16 +1,15 @@
 """Read-only access to already-built evidence; opening the UI never calls a model."""
 
-import json
-import re
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Request
 from fastapi.responses import FileResponse, Response
 
 from app.schemas.contracts import EvidencePacket
-from app.datasets.evidence import EVIDENCE_ROOT
-from app.datasets.evidence import ROOT
+from app.datasets.evidence import EVIDENCE_ROOT, ROOT
+from app.datasets.evidence_store import EvidencePacketNotFound, load_packet, read_evidence_index
 from app.infrastructure.artifacts import checked_asset
+from app.routers.dependencies import accepts_gzip
 from app.schemas.training_contracts import SceneManifest
 
 router = APIRouter(prefix="/api/evidence", tags=["evidence"])
@@ -19,8 +18,7 @@ PacketId = Annotated[str, Path(pattern=r"^[a-f0-9]{24}$")]
 
 @router.get("")
 def index() -> dict:
-    path = EVIDENCE_ROOT / "index.json"
-    value = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"packets": [], "association_audits": [], "errors": []}
+    value = read_evidence_index(root=EVIDENCE_ROOT)
     for item in value["packets"]:
         saved = packet(item["packet_id"])
         if (item["context"], item["timestamp"], item["object_id"]) != (
@@ -32,10 +30,12 @@ def index() -> dict:
 
 @router.get("/{packet_id}", response_model=EvidencePacket)
 def packet(packet_id: PacketId) -> EvidencePacket:
-    path = EVIDENCE_ROOT / packet_id / "packet.json"
-    if not path.exists():
-        raise HTTPException(404, "Evidence packet not found")
-    return EvidencePacket.model_validate_json(path.read_text(encoding="utf-8"))
+    try:
+        return load_packet(packet_id, root=EVIDENCE_ROOT)
+    except EvidencePacketNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/{packet_id}/assets/{name}")
@@ -58,23 +58,18 @@ def inspection(packet_id: PacketId, request: Request, preview_only: bool = False
             if not evidence.scene:
                 raise HTTPException(409, "Official scene not prepared")
             return inspect_packet(packet_id, evidence.scene.manifest_sha256)
-        if not (EVIDENCE_ROOT / packet_id / 'packet.json').is_file():
-            raise HTTPException(404, "Evidence packet not found")
         # Recheck the preview's input versions before honoring a browser validator.
         etag, body, compressed = scene_preview(packet_id)
         headers = {'Cache-Control': 'private, no-cache', 'ETag': etag, 'Vary': 'Accept-Encoding'}
         validators = request.headers.get('if-none-match', '').split(',')
         if any(value.strip().removeprefix('W/') in {'*', etag[2:]} for value in validators):
             return Response(status_code=304, headers=headers)
-        for value in request.headers.get('accept-encoding', '').split(','):
-            accepted = re.fullmatch(
-                r'gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?', value.strip(), re.I
-            )
-            if accepted and (accepted[1] is None or float(accepted[1]) > 0):
-                body = compressed
-                headers['Content-Encoding'] = 'gzip'
-                break
+        if accepts_gzip(request):
+            body = compressed
+            headers['Content-Encoding'] = 'gzip'
         return Response(body, media_type='application/json', headers=headers)
+    except EvidencePacketNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
     except (ValueError, OSError, KeyError) as exc:
         raise HTTPException(409, str(exc)) from exc
 

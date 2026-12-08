@@ -447,17 +447,3 @@ class TargetPreparer:
         if not has_multimodal_evidence(packet):
             raise EvidenceRejected(packet)
         return packet
-
-
-def register_packet(packet):
-    path = EVIDENCE_ROOT / "index.json"
-    index = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"packets": [], "association_audits": [], "errors": []}
-    if not any(p["packet_id"] == packet.packet_id for p in index["packets"]):
-        index["packets"].append({"packet_id": packet.packet_id, "context": packet.context,
-                                 "timestamp": packet.frame_timestamp_micros, "object_id": packet.target_object_id,
-                                 "category": packet.target.category, "views": len(packet.views),
-                                 "candidate_count": len(packet.candidates), "same_class_count": packet.contrast.same_class_count,
-                                 "contrast_status": packet.contrast.status, "ready_for_generation": packet.ready_for_generation,
-                                 "warnings": packet.warnings})
-        index["scope"] = "prepared targets; complete track coverage is in the versioned catalog"
-        atomic_json(path, index)

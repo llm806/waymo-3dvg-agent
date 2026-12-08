@@ -5429,23 +5429,49 @@ def test_adaptive_loop_two_blind_orders_and_idempotent_completion(tmp_path, monk
     # response bodies, query strings or starting the application lifespan.
     import asyncio
     import app.main as main_module
+    from app.infrastructure import http_diagnostics
     from fastapi.responses import JSONResponse
     logged=[];offset=[0.];real_clock=time.monotonic
     with monkeypatch.context() as api_timing:
-        api_timing.setattr(main_module.time,'monotonic',lambda:real_clock()+offset[0])
-        api_timing.setattr(main_module,'diagnostic_event',lambda root,event,**fields:logged.append((event,fields)))
+        api_timing.setattr(http_diagnostics.time,'monotonic',lambda:real_clock()+offset[0])
+        api_timing.setattr(http_diagnostics,'diagnostic_event',lambda root,event,**fields:logged.append((event,fields)))
         request=SimpleNamespace(method='GET',url=SimpleNamespace(path='/api/batches/private-id'),
-            scope={'route':SimpleNamespace(path='/api/batches/{job_id}')})
+            scope={'route':SimpleNamespace(path='/api/batches/{job_id}')},
+            state=SimpleNamespace(), path_params={'job_id':'a' * 24})
         async def fast_response(_):return JSONResponse({'private':'not logged'})
         async def slow_response(_):
             offset[0]+=1.5
             return JSONResponse({'private':'not logged'})
-        asyncio.run(main_module.request_diagnostics(request,fast_response))
+        asyncio.run(http_diagnostics._log_request(request, fast_response, log_root=tmp_path))
         assert not logged
-        asyncio.run(main_module.request_diagnostics(request,slow_response))
+        slow = asyncio.run(http_diagnostics._log_request(request, slow_response, log_root=tmp_path))
     assert len(logged)==1 and logged[0][0]=='api_request'
     assert logged[0][1]['slow_read'] and logged[0][1]['elapsed_seconds']>=1.5
     assert logged[0][1]['path']=='/api/batches/{job_id}' and 'private' not in json.dumps(logged)
+    assert logged[0][1]['request_id'] == slow.headers['X-Request-ID'] and logged[0][1]['job_id'] == 'a' * 24
+    import logging
+
+    access_log = logging.getLogger('uvicorn.access')
+    batch_url = '/api/batches/' + 'a' * 24
+    preview_url = '/api/evidence/' + 'a' * 24 + '/inspection?preview_only=true'
+
+    def access_record(method, url, status):
+        return access_log.makeRecord(
+            access_log.name, logging.INFO, __file__, 0, '%s - "%s %s HTTP/%s" %d',
+            ('127.0.0.1:0', method, url, '1.1', status), None,
+        )
+
+    with http_diagnostics.quiet_routine_access():
+        for url in ('/api/batches', '/api/system/status', batch_url + '/progress', batch_url + '?compact=true'):
+            assert not access_log.filter(access_record('GET', url, 200))
+            assert access_log.filter(access_record('GET', url, 503))
+        assert not access_log.filter(access_record('GET', preview_url, 304))
+        for method, url, status in (
+            ('GET', preview_url, 200), ('GET', preview_url, 409), ('GET', '/favicon.ico', 304),
+            ('GET', batch_url, 200), ('POST', '/api/batches', 201),
+        ):
+            assert access_log.filter(access_record(method, url, status))
+    assert access_log.filter(access_record('GET', preview_url, 304))
     telemetry = tmp_path / 'timing-only'
     with monkeypatch.context() as timing_clock:
         clocks = {'wall':0., 'cpu':0.}
@@ -5485,6 +5511,54 @@ def test_adaptive_loop_two_blind_orders_and_idempotent_completion(tmp_path, monk
         pass
     broken.close('finished')
     assert broken.unavailable
+    import app.infrastructure.diagnostics as diagnostics
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+
+    def failing_request(job_id: str, failure: str):
+        if failure == 'conflict':
+            raise HTTPException(409, 'Conflict')
+        if failure == 'database':
+            raise sqlite3.OperationalError('Database unavailable')
+        raise RuntimeError('Unhandled error')
+
+    def diagnostic_api(root):
+        api = FastAPI()
+        http_diagnostics.install_http_diagnostics(api, root)
+        api.add_exception_handler(sqlite3.Error, main_module.database_unavailable)
+        api.add_api_route('/api/batches/{job_id}/{failure}', failing_request)
+        return api
+
+    event_root = tmp_path / 'request-logs'
+    with monkeypatch.context() as api_logs, TestClient(diagnostic_api(event_root), raise_server_exceptions=False) as client:
+        api_logs.setattr(main_module, 'LOG_ROOT', event_root)
+        responses = {kind: client.get(batch_url + '/' + kind)
+                     for kind in ('conflict', 'database', 'unhandled')}
+        assert [response.status_code for response in responses.values()] == [409, 503, 500]
+        assert responses['unhandled'].text == 'Internal Server Error'
+        entries = [json.loads(line) for line in (event_root / 'logs/application.jsonl').read_text(encoding='utf-8').splitlines()]
+        correlation = {
+            kind: [(entry['event'], entry['level']) for entry in entries
+                   if entry['request_id'] == response.headers['X-Request-ID']]
+            for kind, response in responses.items()
+        }
+        assert correlation == {
+            'conflict': [('api_request', 'WARNING')],
+            'database': [('database_unavailable', 'ERROR'), ('api_request', 'ERROR')],
+            'unhandled': [('request_failed', 'ERROR')],
+        }
+        assert all(entry['job_id'] == 'a' * 24 and entry['path'] == '/api/batches/{job_id}/{failure}' for entry in entries)
+
+        warnings = []
+        api_logs.setattr(diagnostics, '_next_warning_at', float('-inf'))
+        api_logs.setattr(logging.getLogger('waymo.diagnostics'), 'warning', lambda message, kind: warnings.append((message, kind)))
+        with TestClient(diagnostic_api(blocked_log)) as blocked_client:
+            conflict = blocked_client.get(batch_url + '/conflict')
+        assert conflict.status_code == 409 and conflict.json() == {'detail': 'Conflict'}
+        diagnostics.diagnostic_event(event_root, 'cannot_serialize', value=float('nan'))
+        assert len(warnings) == 1 and warnings[0][1] in {
+            'FileExistsError', 'FileNotFoundError', 'NotADirectoryError', 'PermissionError',
+        }
 
     # Broken persisted identity is rejected before spending another model call.
     from app.agent.agent_runtime import initial_run, run_agent
@@ -6731,7 +6805,7 @@ def test_multiple_successes_count_unique_objects_until_goal(harness, monkeypatch
     detail = service.store.detail(job)
     assert detail['status'] == 'paused' and detail['model_calls_reserved'] == 12
     import app.routers.batches as workspace_routes
-    workspace_request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(batches=service)))
+    workspace_request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(batches=service)),headers={})
     with worker.store.connect() as db:
         db.execute("UPDATE runs SET snapshot=json_set(snapshot,'$.candidate_appearance',json(?)) WHERE run_id=?",
             (json.dumps({'unused':'LIVE_VIEW_MUST_NOT_DECODE_EVIDENCE'}),detail['items'][0]['run_id']))
@@ -6749,6 +6823,15 @@ def test_multiple_successes_count_unique_objects_until_goal(harness, monkeypatch
         compact_response=workspace_routes.detail(job,workspace_request,compact=True)
         assert compact_response.media_type=='application/json'
         compact_view=json.loads(compact_response.body.decode())
+    from gzip import decompress
+    workspace_request.headers['accept-encoding'] = 'gzip'
+    compressed = workspace_routes.detail(job, workspace_request, compact=True)
+    assert compressed.headers['content-encoding'] == 'gzip'
+    assert compressed.headers['vary'] == 'Accept-Encoding'
+    assert compressed.headers['cache-control'] == 'no-store'
+    assert json.loads(decompress(compressed.body))['items'] == compact_view['items']
+    workspace_request.headers['accept-encoding'] = 'gzip;q=0'
+    assert 'content-encoding' not in workspace_routes.detail(job, workspace_request, compact=True).headers
     for field in ('counts','selection_progress','model_calls_reserved','resume','status'):
         assert compact_view[field]==full_view[field]
     live_view=json.loads(workspace_routes.progress(job,workspace_request).body)
@@ -6793,7 +6876,7 @@ def test_multiple_successes_count_unique_objects_until_goal(harness, monkeypatch
         compact_catalog.setattr(workspace_routes,'load_catalog',lambda **kwargs:{**catalog,
             'targets':[{**t,'context':t.get('context','excluded-context')} for t in catalog['targets']],
             'summary':{'selected':len(catalog['targets'])},'selection_policy':'test'})
-        page=json.loads(workspace_routes.catalog(offset=0,limit=10000,compact=True).body)
+        page=json.loads(workspace_routes.catalog(workspace_request,offset=0,limit=10000,compact=True).body)
         assert page['total']==len(catalog['targets'])
         assert [t['target_id'] for t in page['targets']]==[t['target_id'] for t in catalog['targets']]
         assert all('selection' not in t and 'alternative_selections' not in t for t in page['targets'])
@@ -6833,7 +6916,9 @@ def test_multiple_successes_count_unique_objects_until_goal(harness, monkeypatch
     ledger = service.store.continuation_budget(job)
     assert ledger['limit'] is None and ledger['spent'] == 32
     from app.routers.batches import report
-    report_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(batches=service)))
+    report_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        batches=service, research=ResearchStore(worker.store),
+    )))
     # The task index must survive a slow/broken sample detail reader, and keep
     # completed tasks and their counters visible after a page/server reload.
     from app.routers.batches import index
@@ -6893,7 +6978,20 @@ def test_multiple_successes_count_unique_objects_until_goal(harness, monkeypatch
     call = worker.root / retired['run_id'] / 'model/00-observe'
     atomic_json(call / 'input.json', [])
     atomic_json(call / 'result.json', {'status':'completed', 'usage':{'total_tokens':11}, 'elapsed_seconds':2})
-    root_metrics = report(job, report_request)['core_metrics']
+    from app.quality import batch_metrics as metrics_module
+    result_reads = []
+    original_read = Path.read_text
+
+    def track_call_result(path, *args, **kwargs):
+        if path == call / 'result.json':
+            result_reads.append(path)
+        return original_read(path, *args, **kwargs)
+
+    with monkeypatch.context() as report_reads:
+        report_reads.setattr(Path, 'read_text', track_call_result)
+        report_reads.setattr(metrics_module, 'summarize', lambda *_: pytest.fail('Report already computed evaluation'))
+        root_metrics = report(job, report_request)['core_metrics']
+    assert result_reads == [call / 'result.json']
     assert root_metrics['counts']['attempted'] == root_metrics['counts']['settled'] == 4
     assert root_metrics['counts']['passed'] == 2 and root_metrics['speed']['new_passes_per_active_hour'] > 0
     assert root_metrics['cost']['reserved_model_calls'] == 33
@@ -7689,6 +7787,36 @@ def test_multiple_successes_count_unique_objects_until_goal(harness, monkeypatch
 
 def test_training_uses_full_scene_and_detects_changed_assets(scene, monkeypatch):
     folder, _, _ = scene
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.datasets import evidence_store, inspection
+    from app.routers import evidence as evidence_routes
+
+    evidence_root = folder / 'published-evidence'
+    saved = packet()
+    evidence_file = evidence_root / saved.packet_id / 'packet.json'
+    assert evidence_store.read_evidence_index(root=evidence_root)['packets'] == []
+    atomic_json(evidence_file, saved.model_dump())
+    evidence_store.register_packet(saved, root=evidence_root)
+    evidence_store.register_packet(saved, root=evidence_root)
+    assert [row['packet_id'] for row in evidence_store.read_evidence_index(root=evidence_root)['packets']] == [saved.packet_id]
+    assert evidence_store.load_packet(saved.packet_id, root=evidence_root).model_dump(mode='json') == saved.model_dump(mode='json')
+    with pytest.raises(ValueError, match='Invalid evidence packet ID'):
+        evidence_store.load_packet('../packet', root=evidence_root)
+    with monkeypatch.context() as evidence_paths:
+        evidence_paths.setattr(evidence_routes, 'EVIDENCE_ROOT', evidence_root)
+        evidence_paths.setattr(inspection, 'EVIDENCE_ROOT', evidence_root)
+        api = FastAPI()
+        api.include_router(evidence_routes.router)
+        with TestClient(api) as client:
+            endpoint = f'/api/evidence/{saved.packet_id}'
+            assert client.get(endpoint).json() == saved.model_dump(mode='json')
+            missing = '/api/evidence/' + 'b' * 24
+            assert client.get(missing).status_code == 404
+            assert client.get(missing + '/inspection?preview_only=true').status_code == 404
+            atomic_json(evidence_file, {**saved.model_dump(), 'packet_id': 'c' * 24})
+            assert client.get(endpoint).status_code == 409
+
     from scripts.convert_pointcloud import read_lidar_frame
     import threading
     barrier=threading.Barrier(3)

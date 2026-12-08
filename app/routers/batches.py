@@ -11,7 +11,7 @@ from starlette.background import BackgroundTask
 
 from app.agent.batch import BatchSpec
 from app.datasets.catalog import load_catalog
-from app.routers.dependencies import Control, Id, mutation_origin
+from app.routers.dependencies import Control, Id, compact_json_response, mutation_origin
 from app.infrastructure.storage import RunBusy
 
 router = APIRouter(prefix="/api/batches", tags=["batches"])
@@ -145,7 +145,7 @@ def delete(body: Deletion, request: Request):
 
 
 @router.get("/catalog")
-def catalog(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=10000),
+def catalog(request: Request, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=10000),
             status: str | None = None, category: str | None = None, context: str | None = None,
             compact: bool = False):
     try:
@@ -166,7 +166,7 @@ def catalog(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=10000
             "targets": [{**t, "source_file": value["sources"].get(t["context"], {}).get("lidar_box", {}).get("file")}
                         for t in page],
             "total": len(rows), "offset": offset, "limit": limit}
-    return JSONResponse(result, headers={'Cache-Control': 'no-store'}) if compact else result
+    return compact_json_response(request, result) if compact else result
 
 
 @router.get("")
@@ -259,10 +259,8 @@ def detail(job_id: Id, request: Request, compact: bool = False):
         result = {**value, 'resume': service.resume_requirements(value), "items": [{**item, "source_file":
             sources.get(item["target"].get("context"), {}).get("lidar_box", {}).get("file")}
             for item in value["items"]]}
-        # These projections contain only JSON primitives. Encode inside this
-        # synchronous endpoint's worker, avoiding recursive encoding of thousands
-        # of records on the event loop. The default full-detail Python API stays.
-        return JSONResponse(result, headers={'Cache-Control': 'no-store'}) if compact else result
+        # Encode and compress the workbench projection on the synchronous worker.
+        return compact_json_response(request, result) if compact else result
     except ValueError as exc:
         raise HTTPException(404, "Batch not found") from exc
 
@@ -342,17 +340,17 @@ def build_report(job_id, request, download=False):
     for state in states:
         actual.extend({key:call[key] for key in ('status','usage','elapsed_seconds','remote_outcome') if key in call}
             for call in call_details(service.runner.root,state,include_requests=False))
-    from app.quality.research import ResearchStore
-    audits = ResearchStore(service.runner.store).job_metrics(job_id)
+    audits = request.app.state.research.job_metrics(job_id)
     from app.quality.batch_metrics import task_metrics
-    core = task_metrics(value, all_states, states, actual, audits)
+    evaluation = summarize(states)
+    core = task_metrics(value, all_states, states, actual, audits, evaluation=evaluation)
     result = {"job_id": job_id, "catalog_id": value["spec"]["catalog_id"], "core_metrics":core,
             'method_sha256': value['method_sha256'], 'configuration': value['spec'],
             'execution_revisions': [event['payload'] for event in value['events'] if event['kind']=='execution_revision'],
             'status': value['status'], 'reason': value['reason'],
             "track_denominator": len(value["items"]), "processing_counts": value["counts"],
             "model_calls_reserved": value["model_calls_reserved"],
-            "evaluation": summarize(states),
+            "evaluation": evaluation,
             "training_eligible": False, "scope": "Task-level runtime diagnostics; independent quality is reported only by sealed blind audits."}
     if download:
         return Response(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2), media_type='application/json',

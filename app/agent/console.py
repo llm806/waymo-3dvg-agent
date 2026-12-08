@@ -10,10 +10,10 @@ from uuid import uuid4
 
 from app.agent.agent_runtime import TERMINAL, initial_run, run_agent
 from app.schemas.contracts import EvidencePacket
-from app.datasets.evidence import EVIDENCE_ROOT, atomic_json
 from app.agent.harness import RUN_ROOT
 from app.agent.model_calls import QwenCalls, saved_call_diagnostic
 from app.quality.relations import expand_relations
+from app.infrastructure.artifacts import atomic_json
 from app.infrastructure.storage import RunBusy, RunStore
 from app.infrastructure.model_slots import ModelSlots
 
@@ -124,13 +124,6 @@ class ConsoleRunner:
         self.pool.shutdown(wait=True)
 
 
-def load_packet(packet_id: str) -> EvidencePacket:
-    path = EVIDENCE_ROOT / packet_id / "packet.json"
-    if not path.is_file():
-        raise ValueError("Evidence packet not found")
-    return EvidencePacket.model_validate_json(path.read_text(encoding="utf-8"))
-
-
 def call_details(root: Path, run: dict, *, include_requests=True) -> list[dict]:
     folder = root / run["run_id"]
     if run.get("kind") == "counterfactual_audit":
@@ -147,13 +140,17 @@ def call_details(root: Path, run: dict, *, include_requests=True) -> list[dict]:
                     if part.get("type") == "image_url":
                         part["image_url"] = {"url": "[image evidence; see current sample]"}
         result_file = call_folder / "result.json"
-        result = json.loads(result_file.read_text(encoding="utf-8")) if result_file.exists() else {}
+        if result_file.exists():
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+            diagnostic = saved_call_diagnostic(call_folder, result=result)
+        else:
+            result, diagnostic = {}, {}
         item = {"folder": call_folder.name,
                 "status": result.get("status", "reserved"),
                 **{k: result[k] for k in ("answer", "reasoning_content", "usage", "elapsed_seconds", "started_at", "model_requested",
                                          "model_returned", "finish_reason", "error_type", "validation_errors", "network_error_types",
                                          "os_error_codes", "remote_outcome", "retryable", "network_diagnosis") if k in result}}
-        item.update(saved_call_diagnostic(call_folder))
+        item.update(diagnostic)
         if include_requests:
             item['request'] = request
         if include_requests and result.get("status") == "running":
