@@ -1,3 +1,4 @@
+import { workspaceMutation, invalidateWorkspaceReads } from '../../shared/workspaceReads'
 import { evaluationTitle, serviceText, t, useLocale } from '../../shared/locale.ts'
 import type { InterfaceMessage } from '../../shared/locale.ts'
 import { useEffect, useRef, useState } from 'react'
@@ -35,7 +36,7 @@ export function useTaskDeletion({ onDeleted, isActive, studyId }: {
   }
 
   async function operation(action: 'preview' | 'delete', values: Record<string, unknown>) {
-    const response = await fetch('/api/batches/deletion/operations', {
+    const response = await workspaceMutation('/api/batches/deletion/operations', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...values, action }),
     })
     if (response.status === 404) throw new Error(t("后端尚未加载删除进度功能，请重启后端并刷新页面后再操作。"))
@@ -74,6 +75,7 @@ export function useTaskDeletion({ onDeleted, isActive, studyId }: {
     try {
       const result = await operation('delete', { job_ids: review.requested, token: review.token,
         return_to_pool: review.return_to_pool }) as { deleted_job_ids: string[]; cleanup_pending: boolean }
+      invalidateWorkspaceReads()
       if (result.cleanup_pending) {
         setPending(true); setError("任务记录已删除，但部分文件仍被占用。关闭占用文件的程序后，点击“重试清理”。")
       } else {

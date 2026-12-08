@@ -1,3 +1,4 @@
+import { workspaceMutation, workspaceSnapshot, readWorkspaceJson, invalidateWorkspaceReads } from '../../shared/workspaceReads'
 import { serviceText, localizeLabels, t, useLocale } from '../../shared/locale.ts'
 import type { InterfaceMessage } from '../../shared/locale.ts'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -6,7 +7,7 @@ import { HelpHint } from '../../components/Help'
 import { taskName } from '../../shared/taskName'
 import { cameraViewLabel } from '../../shared/cameraViews'
 import type { Confirmation, TaskSceneData } from './TaskScene'
-import { objectName, categoryLabel, errorMessage, readJson, readPollingJson, manualReviewLabels, automaticCheckLabels, automaticCheckState, sampleFilterLabels, matchesSampleFilter } from '../../shared/annotationDisplay'
+import { objectName, categoryLabel, errorMessage, readJson, manualReviewLabels, automaticCheckLabels, automaticCheckState, sampleFilterLabels, matchesSampleFilter } from '../../shared/annotationDisplay'
 import SampleReview from './SampleReview'
 import type { ManualReview } from './SampleReview'
 import { sampleUrl } from '../../navigation'
@@ -27,10 +28,10 @@ function fromUrl() { const p=new URLSearchParams(window.location.hash.split('?')
 export default function TaskSamples() {
   useLocale()
 
-  const restoredView=initialResultView(window.location.hash)
+  const restoredView=useMemo(()=>initialResultView(window.location.hash),[])
   const [review,setReview]=useState(restoredView.review)
-  const [jobs,setJobs]=useState<Job[]>([]),[jobId,setJobId]=useState(restoredView.jobId),[loaded,setLoaded]=useState(false)
-  const [samples,setSamples]=useState<Samples|null>(null),[requestedOrdinal,setOrdinal]=useState(restoredView.ordinal)
+  const [jobs,setJobs]=useState<Job[]>(()=>workspaceSnapshot<{jobs:Job[]}>('/api/batches')?.jobs??[]),[jobId,setJobId]=useState(restoredView.jobId),[loaded,setLoaded]=useState(()=>!!workspaceSnapshot('/api/batches'))
+  const [samples,setSamples]=useState<Samples|null>(()=>workspaceSnapshot<Samples>(`/api/batches/${restoredView.jobId}/samples`)??null),[requestedOrdinal,setOrdinal]=useState(restoredView.ordinal)
   const [scene,setScene]=useState<TaskSceneData|null>(null),[selected,setSelected]=useState('')
   const [confirmation,setConfirmation]=useState<Confirmation|null>(null),[busy,setBusy]=useState(false)
   const [error,setError]=useState(''),[sceneError,setSceneError]=useState('')
@@ -91,7 +92,6 @@ export default function TaskSamples() {
       const location=fromUrl()
       if(!window.location.hash.startsWith('#results?')||!location.job||!location.ordinal)return
       focusSample(location.job,location.ordinal)
-      setRefresh(v=>v+1)
     }
     window.addEventListener('hashchange',follow)
     return()=>window.removeEventListener('hashchange',follow)
@@ -101,7 +101,7 @@ export default function TaskSamples() {
     let intervalMs=10000
     function schedule(){timer=setTimeout(()=>{if(document.hidden)schedule();else void poll()},intervalMs)}
     async function poll(){try{
-      const value=await readPollingJson('/api/batches',c.signal)
+      const value=await readWorkspaceJson<{jobs:Job[];active_batch_id:string|null}>('/api/batches',10000)
       if(c.signal.aborted)return
       setJobs(value.jobs);setLoaded(true);setJobsError('')
       intervalMs=value.active_batch_id||value.jobs.some((j:Job)=>['running','queued'].includes(j.status))?10000:30000
@@ -123,7 +123,7 @@ export default function TaskSamples() {
     async function poll(){try{
       setLoading(true)
       const generation=reviewGeneration.current
-      const value=await readPollingJson(`/api/batches/${jobId}/samples`,c.signal,30000) as Samples
+      const value=await readWorkspaceJson<Samples>(`/api/batches/${jobId}/samples`,5000)
       if(c.signal.aborted)return
       // Relinking a retry removes its old result. Keep its submitting form
       // mounted until the request returns so its feedback cannot disappear.
@@ -156,7 +156,7 @@ export default function TaskSamples() {
       fetching=true
       try{
         const generation=reviewGeneration.current
-        const value=await readPollingJson(`/api/batches/${jobId}/samples/${ordinal}/rework`,c.signal) as ReworkState
+        const value=await readWorkspaceJson<ReworkState>(`/api/batches/${jobId}/samples/${ordinal}/rework`,3000)
         if(c.signal.aborted)return
         if(submittingReview.current||generation!==reviewGeneration.current)return
         if(value.job_id!==jobId||value.ordinal!==ordinal)throw new Error(t("返工记录与所选样本不一致。"))
@@ -164,7 +164,7 @@ export default function TaskSamples() {
         const latest=value.item?.attempts?.at(-1)?.expression
         const version=JSON.stringify([jobId,ordinal,value.item?.run_id,latest,value.item?.status])
         if(latest&&(value.item?.run_id!==sample?.run_id||latest!==sample?.expression)&&refreshedRework.current!==version){
-          refreshedRework.current=version;setRefresh(v=>v+1)
+          refreshedRework.current=version;invalidateWorkspaceReads();setRefresh(v=>v+1)
         }
         interval=value.item&&['pending','preparing','running'].includes(value.item.status)?3000:30000
       }catch(e){if(!c.signal.aborted)setReworkError(errorMessage(e))}
@@ -182,7 +182,7 @@ export default function TaskSamples() {
     const cached=sceneCache.current.get(cacheKey)
     function display(v:TaskSceneData){setScene(v);setSceneError('');setSelected(review?v.confirmation?.selected_candidate_id??'':v.selected_candidate_id??'');setConfirmation(review?v.confirmation:null)}
     if(cached){display(cached);return}
-    void fetch(`/api/batches/${jobId}/samples/${ordinal}/scene?review=${review}`,{signal:c.signal}).then(readJson).then((v:TaskSceneData)=>{
+    void readWorkspaceJson<TaskSceneData>(`/api/batches/${jobId}/samples/${ordinal}/scene?review=${review}`,30000,cacheKey).then((v:TaskSceneData)=>{
       if(c.signal.aborted)return
       if(v.job_id!==jobId||v.ordinal!==ordinal)throw new Error(t("返回的场景与所选任务样本不一致。"))
       sceneCache.current.set(cacheKey,v)
@@ -194,7 +194,6 @@ export default function TaskSamples() {
   function openSample(id:string,n:number){
     focusSample(id,n)
     window.location.hash=sampleUrl(id,n)
-    setRefresh(v=>v+1)
   }
   useEffect(()=>{
     if(scrollToSample.current&&sampleArea.current){
@@ -278,7 +277,7 @@ export default function TaskSamples() {
     reviewBusy(true);setApproving(true)
     setActionFeedback({...target,error:false,message:"正在保存人工审批，请稍候…"})
     try{
-      const value=await readJson(await fetch(`/api/batches/${target.jobId}/samples/${target.ordinal}/review`,{
+      const value=await readJson(await workspaceMutation(`/api/batches/${target.jobId}/samples/${target.ordinal}/review`, {
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({revision:target.revision,verdict:'accepted',notes:sample.manual_review?.notes??'',
           ...(!sample.automatic_passed?{approve_failed:true}:{})}),
@@ -289,7 +288,7 @@ export default function TaskSamples() {
     finally{setApproving(false);reviewBusy(false);setRefresh(v=>v+1)}
   }
   function retryRequested(value:{job_id:string;ordinal:number;message?:string}) {
-    setRetryReceipt(value)
+    invalidateWorkspaceReads();setRefresh(v=>v+1);setRetryReceipt(value)
     setReworkTarget('');openSample(value.job_id,value.ordinal)
   }
   function openRetry(id:string){openSample(id,ordinal)}
@@ -297,7 +296,7 @@ export default function TaskSamples() {
     if (!sample || busy || !sample.can_review || sample.manual_review?.verdict === 'discarded') return
     reviewBusy(true); setSampleActionError('')
     try {
-      const value = await readJson(await fetch(`/api/batches/${jobId}/samples/${sample.ordinal}`, {
+      const value = await readJson(await workspaceMutation(`/api/batches/${jobId}/samples/${sample.ordinal}`, {
         method: 'DELETE', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ run_id: sample.run_id, packet_id: sample.packet_id, expression: sample.expression }),
       })) as ManualReview & { jobs?: Job[] }
@@ -309,7 +308,7 @@ export default function TaskSamples() {
     if(!scene||!selected||busy||submittingReview.current)return
     reviewBusy(true);setSceneError('')
     try{
-      const value=await readJson(await fetch(`/api/batches/${jobId}/samples/${ordinal}/confirm`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:scene.revision,selected_candidate_id:selected})})) as Confirmation
+      const value=await readJson(await workspaceMutation(`/api/batches/${jobId}/samples/${ordinal}/confirm`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:scene.revision,selected_candidate_id:selected})})) as Confirmation
       sceneCache.current.clear();setConfirmation(value)
       setActionFeedback({jobId,ordinal,revision:scene.revision,error:!value.correct,
         message:value.correct?"定位已确认正确。请点击“审批通过并纳入可用集”保存最终审批。":"定位未通过，请在图像或点云中重新选择物体，审批尚未保存。"})
@@ -350,7 +349,7 @@ export default function TaskSamples() {
   const page=Math.max(0,Math.min(listPage,Math.ceil(visibleRows.length/pageSize)-1))
   const pageRows=visibleRows.slice(page*pageSize,(page+1)*pageSize)
   function stepSample(offset:number){const next=index+offset;if(next<0||next>=visibleRows.length)return;setListPage(Math.floor(next/pageSize));chooseSample(visibleRows[next].ordinal)}
-  function reloadResults(){sceneCache.current.clear();setSceneRequest(v=>v+1);setRefresh(v=>v+1)}
+  function reloadResults(){invalidateWorkspaceReads();sceneCache.current.clear();setSceneRequest(v=>v+1);setRefresh(v=>v+1)}
   function filterChecks(value:CheckFilter){pageTarget.current=null;if(value!=='all'&&!listedRows.some(s=>s.ordinal===requestedOrdinal&&matchesSampleFilter(s,value)))setOrdinal(0);setCheckFilter(value);setListPage(0);setSceneError('');setSelectionError('')}
   const checkState=sample?automaticCheckState(sample):null
   const checkLabel=sample?.manual_approved?t("人工审批通过 · 当前可用"):checkState?automaticCheckLabels[checkState]:''

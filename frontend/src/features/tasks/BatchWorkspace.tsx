@@ -1,3 +1,4 @@
+import { workspaceMutation, readWorkspaceJson, invalidateWorkspaceReads } from '../../shared/workspaceReads'
 import { serviceText, localizeLabels, t, useLocale } from '../../shared/locale.ts'
 import type { InterfaceMessage } from '../../shared/locale.ts'
 import { useEffect, useMemo, useState } from 'react'
@@ -179,7 +180,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
     let intervalMs = 10000
     async function poll() {
       try {
-        const index = await readPollingJson('/api/batches', c.signal, 45000) as { jobs: Job[]; active_batch_id: string | null }
+        const index = await readWorkspaceJson<{ jobs: Job[]; active_batch_id: string | null }>('/api/batches', 0)
         if (c.signal.aborted) return
         setJobsLoaded(true); setJobsError('')
         intervalMs = index.active_batch_id || index.jobs.some(job => job.executor_active || ['running', 'queued'].includes(job.status)) ? 10000 : 30000
@@ -293,7 +294,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
       if (!readiness?.supports_candidate_replacement) throw new Error(t("后端尚未加载自动补选功能，请重启服务后再创建任务。"))
       if (!readiness.supports_unlimited_batches) throw new Error(t("后端尚未加载取消任务总调用上限的修改，请重启服务后再创建任务。"))
       if (!readiness.supports_vision_model_checks) throw new Error(t("后端尚未加载模型图像能力检查，请重启服务后再创建任务。"))
-      const response = await readJson(await fetch('/api/batches', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ catalog_id: catalog!.catalog_id, dataset_split: datasetSplit, target_ids: available.map(t => t.target_id), desired_count: selected.length, prepare_only: false }) }))
+      const response = await readJson(await workspaceMutation('/api/batches', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ catalog_id: catalog!.catalog_id, dataset_split: datasetSplit, target_ids: available.map(t => t.target_id), desired_count: selected.length, prepare_only: false }) }))
       setChosen(response.job_id); setDetail(await readJson(await fetch('/api/batches/' + response.job_id + '?compact=true')))
       setMetricsResult(null); setResultPage(0); setResultFilter(''); setResultScope('results')
       setFeedback(response.reused_job ? "已打开相同配置的已有任务。" : "任务已创建。点击“开始自动标注”执行。")
@@ -303,7 +304,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
     setProgress(null)
     setBusy(true); setError(''); setFeedback('')
     try {
-      const receipt = await readJson(await fetch('/api/batches/' + detail!.job_id + (command === 'start' ? '/start' : '/control'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: command === 'start' ? undefined : JSON.stringify({ command }) }))
+      const receipt = await readJson(await workspaceMutation('/api/batches/' + detail!.job_id + (command === 'start' ? '/start' : '/control'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: command === 'start' ? undefined : JSON.stringify({ command }) }))
       setPollVersion(v => v + 1)
       setFeedback(receipt.queued ? ["已加入队列，当前第 {0} 位。前面的任务完成后自动开始。", receipt.queue_position] : '')
     } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
@@ -315,7 +316,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
     setProgress(null)
     setBusy(true); setError(''); setFeedback('')
     try {
-      const { progress, jobs: updatedJobs, ...decision } = await readJson(await fetch(`/api/batches/${jobId}/samples/${item.ordinal}`, {
+      const { progress, jobs: updatedJobs, ...decision } = await readJson(await workspaceMutation(`/api/batches/${jobId}/samples/${item.ordinal}`, {
         method: 'DELETE', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ run_id: item.run_id, packet_id: item.packet_id, expression: item.expression }),
       })) as ManualReview & { progress: { passed: number }; jobs: Job[] }
@@ -469,7 +470,7 @@ export default function BatchWorkspace({ onOpenPacket, active = true }: { onOpen
       {readiness && !readiness.annotation_ready && <p className="error" role="alert">{t("暂无法创建任务：")}{readiness.checks.filter(c => !c.ready).map(c => t("{0}缺失，{1}", serviceText(c.name), serviceText(c.detail))).join(t('；'))}</p>}
     </form>
 
-    <TaskManager jobs={jobs} loading={!jobsLoaded && !jobsError} loadError={jobsError} onReload={() => setPollVersion(v => v + 1)} onBusyChange={setMaintenanceBusy} current={chosen || detail?.job_id} activeJobId={activeJob ?? undefined} labels={labels}
+    <TaskManager jobs={jobs} loading={!jobsLoaded && !jobsError} loadError={jobsError} onReload={() => { invalidateWorkspaceReads(); setPollVersion(v => v + 1) }} onBusyChange={setMaintenanceBusy} current={chosen || detail?.job_id} activeJobId={activeJob ?? undefined} labels={labels}
       onOpen={id => { if (id === (chosen || detail?.job_id)) return; setChosen(id); setDetail(null); setMetricsResult(null); setResultPage(0); setResultFilter(''); setResultScope('results'); setFeedback('') }}
       onDeleted={ids => { setJobs(previous => previous.filter(j => !ids.includes(j.job_id))); if ((detail && ids.includes(detail.job_id)) || ids.includes(chosen)) { setChosen(''); setDetail(null); setMetricsResult(null); setResultPage(0); setResultFilter(''); setResultScope('results'); setFeedback('') } setPollVersion(v => v + 1) }} />
     {(detail || feedback || (jobs.length > 0 && !syncError)) && <div className="task-workspace">

@@ -104,6 +104,15 @@ def study_report(report):
             'review_protocol': QUALITY_REVIEW_PROTOCOL, 'limitations': QUALITY_LIMITATIONS}
 
 
+def study_report_summary(report):
+    if not report:
+        return report
+    summary = {key: report[key] for key in ('quality', 'methods', 'prior_exposure_count') if key in report}
+    if report.get('protocol') == QUALITY_METRICS:
+        summary['quality'] = {key: value for key, value in report['quality'].items() if key != 'first_selection_accuracy'}
+    return summary
+
+
 def exists(db):
     return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='paper_studies'").fetchone())
 
@@ -162,6 +171,8 @@ class PaperStudyStore:
             CREATE TABLE IF NOT EXISTS paper_reviewers(token TEXT PRIMARY KEY,study_id TEXT NOT NULL,role INTEGER NOT NULL,name TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS paper_cases(case_id TEXT PRIMARY KEY,study_id TEXT NOT NULL,ordinal INTEGER NOT NULL,
                 method TEXT NOT NULL,payload TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS paper_cases_study_accepted
+                ON paper_cases(study_id,json_extract(payload,'$.accepted'));
             CREATE TABLE IF NOT EXISTS paper_reviews(case_id TEXT NOT NULL,token TEXT NOT NULL,selection TEXT,answer TEXT,
                 updated_at REAL NOT NULL,localization_seconds REAL NOT NULL DEFAULT 0,corrected_selection TEXT,
                 PRIMARY KEY(case_id,token));
@@ -172,9 +183,14 @@ class PaperStudyStore:
             if 'corrected_selection' not in columns:
                 db.execute('ALTER TABLE paper_reviews ADD COLUMN corrected_selection TEXT')
 
-    def private(self, sid):
+    def private(self, sid, *, compact=False):
         with self.runs.connect() as db:
-            row=db.execute('SELECT * FROM paper_studies WHERE study_id=?',(sid,)).fetchone()
+            if compact:
+                row = db.execute("""SELECT study_id,job_id,spec,status,created_at,method_sha256,
+                    CASE WHEN report IS NOT NULL THEN json_remove(report,'$.rows') END AS report
+                    FROM paper_studies WHERE study_id=?""", (sid,)).fetchone()
+            else:
+                row=db.execute('SELECT * FROM paper_studies WHERE study_id=?',(sid,)).fetchone()
         if not row: raise ValueError('科研实验不存在。')
         return {**dict(row),'spec':json.loads(row['spec']),'report':json.loads(row['report']) if row['report'] else None}
 
@@ -238,12 +254,12 @@ class PaperStudyStore:
                     [(secrets.token_hex(24),sid,i,name) for i,name in enumerate(spec.reviewers)])
             return self.detail(sid,service)
 
-    def list(self, service):
+    def list(self, service, *, compact=False):
         with self.runs.connect() as db: ids=[r['study_id'] for r in db.execute('SELECT study_id FROM paper_studies ORDER BY created_at DESC')]
-        return [self.detail(sid,service) for sid in ids]
+        return [self.detail(sid,service,compact=compact) for sid in ids]
 
-    def detail(self,sid,service):
-        s=self.private(sid)
+    def detail(self,sid,service, *, compact=False):
+        s=self.private(sid,compact=compact)
         with self.runs.connect() as db:
             reviewers=[dict(r) for r in db.execute('SELECT token,role,name FROM paper_reviewers WHERE study_id=? ORDER BY role',(sid,))]
             cases=db.execute('SELECT COUNT(*) FROM paper_cases WHERE study_id=?',(sid,)).fetchone()[0]
@@ -267,7 +283,7 @@ class PaperStudyStore:
                 batch.update(dict(header))
                 batch['finished']=db.execute("SELECT COUNT(*) FROM batch_items WHERE job_id=? AND status NOT IN ('pending','running','preparing')",(s['job_id'],)).fetchone()[0]
         return {k:s[k] for k in ('study_id','job_id','spec','status','created_at')} | {
-            'report':study_report(s['report']),
+            'report': study_report_summary(s['report']) if compact else study_report(s['report']),
             'protocol':s['spec'].get('quality_protocol') or PROTOCOL,'baseline':BASELINE,'cases':cases,'reviewers':reviewers,
             'batch':batch,'method_sha256':s['method_sha256'],'automatic_completion_rate':completion,
             'quality_preview':preview}

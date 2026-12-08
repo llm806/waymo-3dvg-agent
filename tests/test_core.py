@@ -5231,6 +5231,9 @@ def _check_independent_quality_metrics(papers, batches, packet, template):
     preview=papers.detail(study_id,service)['quality_preview']
     report = papers.seal(study_id, service)['report']
     quality = report['quality']
+    overview = papers.detail(study_id, service, compact=True)
+    assert overview['report']['quality'] == quality and 'rows' not in overview['report']
+    assert overview['automatic_completion_rate'] == quality['automatic_completion_rate']
     assert report['protocol'] == QUALITY_METRICS
     assert quality==preview['quality']=={'automatic_completion_rate':wilson(4,6), 'text_accuracy':wilson(2,3),
                                        'blind_target_identification_accuracy':wilson(2,3)}

@@ -1,3 +1,4 @@
+import { workspaceMutation, workspaceSnapshot, readWorkspaceJson, invalidateWorkspaceReads } from '../../shared/workspaceReads'
 import { defaultEvaluationTitle, evaluationTitle, serviceText, localeTag, localizeLabels, t, useLocale } from '../../shared/locale.ts'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
@@ -46,7 +47,7 @@ function selectedStudy(data:Study[],old:string,completedReview:string|null){
 const number=(n:number|null|undefined)=>n==null?t("未记录"):n.toLocaleString(localeTag(),{maximumFractionDigits:2})
 const elapsedSince=(started:number)=>(Date.now()-started)/1000
 async function get<T>(path:string):Promise<T>{return readJson(await fetch('/api/research/'+path)) as Promise<T>}
-async function post<T>(path:string,body:unknown):Promise<T>{return readJson(await fetch('/api/research/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})) as Promise<T>}
+async function post<T>(path:string,body:unknown):Promise<T>{return readJson(await workspaceMutation('/api/research/'+path, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})) as Promise<T>}
 
 export default function ResearchWorkspace() {
   useLocale()
@@ -55,11 +56,13 @@ export default function ResearchWorkspace() {
   return token?<BlindReview key={token} token={token}/>:<StudyManager/>
 }
 
+const studyListUrl='/api/research/studies?compact=true'
+
 function StudyManager(){
   useLocale()
 
-  const [studies,setStudies]=useState<Study[]>([]),[selected,setSelected]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false)
-  const [creating,setCreating]=useState(false),[loading,setLoading]=useState(true)
+  const [studies,setStudies]=useState<Study[]>(()=>workspaceSnapshot<{studies:Study[]}>(studyListUrl)?.studies??[]),[selected,setSelected]=useState(()=>selectedStudy(studies,'',new URLSearchParams(window.location.hash.split('?')[1]).get('review_done'))),[error,setError]=useState(''),[busy,setBusy]=useState(false)
+  const [creating,setCreating]=useState(false),[loading,setLoading]=useState(()=>!workspaceSnapshot(studyListUrl))
   const [loadError,setLoadError]=useState(''),[reload,setReload]=useState(0)
   const [draftTitle,setTitle]=useState<string|null>(null),[size,setSize]=useState('50'),[reviewSize,setReviewSize]=useState('20'),[split,setSplit]=useState('train')
   const title=draftTitle??evaluationTitle()
@@ -70,11 +73,13 @@ function StudyManager(){
     if(busy)return
     const controller=new AbortController()
     let timer:number|undefined
+    let interval=5000
     const load=async()=>{
       try{
         if(document.hidden)return
-        const data=await readPollingJson('/api/research/studies',controller.signal) as {studies:Study[]}
+        const data=await readWorkspaceJson<{studies:Study[]}>(studyListUrl,5000)
         if(controller.signal.aborted)return
+        interval=data.studies.some(s=>s.status!=='sealed')?5000:30000
         setStudies(data.studies)
         setSelected(old=>selectedStudy(data.studies,old,completedReview))
         setLoadError('')
@@ -83,7 +88,7 @@ function StudyManager(){
       }finally{
         if(!controller.signal.aborted){
           if(!document.hidden)setLoading(false)
-          timer=window.setTimeout(load,5000)
+          timer=window.setTimeout(load,interval)
         }
       }
     }
@@ -133,7 +138,7 @@ function StudyManager(){
     {deletion.error&&!deletion.review&&<p className="error" role="alert">{serviceText(deletion.error)}</p>}
     {deletion.feedback&&<p className="operation-feedback" role="status">{serviceText(deletion.feedback)}</p>}
     {deletion.dialog}
-    {loadError&&<div className="error results-error" role="alert"><span>{t("评估记录暂未同步。")}{serviceText(loadError)}</span><button onClick={()=>setReload(v=>v+1)}>{t("重试读取")}</button></div>}
+    {loadError&&<div className="error results-error" role="alert"><span>{t("评估记录暂未同步。")}{serviceText(loadError)}</span><button onClick={()=>{invalidateWorkspaceReads();setReload(v=>v+1)}}>{t("重试读取")}</button></div>}
     <section className="paper-card paper-report" aria-labelledby="evaluation-metrics">
       <h2 id="evaluation-metrics" className="sr-only">{t("评估指标")}</h2>
       <div className="section-heading paper-report-toolbar">
@@ -258,7 +263,7 @@ function useEvaluationProgress(study:Study|undefined,reload:number){
     const load=async()=>{
       try{
         if(!document.hidden){
-          const data=await readPollingJson(`/api/batches/${jobId}/progress`,controller.signal) as BatchProgress
+          const data=await readWorkspaceJson<BatchProgress>(`/api/batches/${jobId}/progress`,5000)
           if(data.status==='queued'){
             const index=await readPollingJson('/api/batches',controller.signal) as {
               jobs:{job_id:string;status:string;queue_paused?:boolean;queue_position?:number|null}[]

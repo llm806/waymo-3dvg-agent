@@ -1,3 +1,4 @@
+import { workspaceMutation } from '../../shared/workspaceReads'
 import { serviceText, t, useLocale } from '../../shared/locale.ts'
 import { useEffect, useRef, useState } from 'react'
 import { errorMessage, readJson, manualReviewLabels } from '../../shared/annotationDisplay'
@@ -39,7 +40,7 @@ export default function SampleReview({ jobId, ordinal, revision, canReview, canR
   }, [submittingRetry])
 
   async function record(verdict: ManualReview['verdict']) {
-    return await readJson(await fetch(`/api/batches/${jobId}/samples/${ordinal}/review`, {
+    return await readJson(await workspaceMutation(`/api/batches/${jobId}/samples/${ordinal}/review`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ revision, verdict, notes: notes.trim(), ...(verdict==='accepted'&&!automaticPassed?{approve_failed:true}:{}) }),
     })) as ManualReview
@@ -61,7 +62,7 @@ export default function SampleReview({ jobId, ordinal, revision, canReview, canR
     onBusy(true); setError('')
     try {
       // The server checks the task's available slot before rejecting this version.
-      const value = await readJson(await fetch(`/api/batches/${jobId}/samples/${ordinal}/retry`, {
+      const value = await readJson(await workspaceMutation(`/api/batches/${jobId}/samples/${ordinal}/retry`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ revision, notes: notes.trim(), ...(retryFailedRunId?{retry_failed_run_id:retryFailedRunId}:{}) }),
       }))

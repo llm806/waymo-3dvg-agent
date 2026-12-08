@@ -1,4 +1,6 @@
-import test from 'node:test'
+import test, { beforeEach } from 'node:test'
+import * as workspaceReads from '../src/shared/workspaceReads.ts'
+beforeEach(workspaceReads.invalidateWorkspaceReads)
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -87,6 +89,7 @@ test('blind review synchronizes picked boxes and safely advances through localiz
   }
   const exports = {}, Scene = ()=>null
   new Function('require','exports',code)(name=>{
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
     if(name==='react')return hooks
     if(name.endsWith('/annotationDisplay'))return {readJson,errorMessage,categoryLabel}
@@ -319,6 +322,7 @@ function manager(outcome, taskCount = 2, activeSecond = false, studyId) {
   }
   const exports = {}
   new Function('require', 'exports', compiled)(name => {
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
     if (name === 'react') return hooks
     if (name === 'react/jsx-runtime') return require(name)
@@ -376,6 +380,7 @@ function manager(outcome, taskCount = 2, activeSecond = false, studyId) {
 test('task quantities accept editable integers and count only passed descriptions', async () => {
   const taskManager = {}
   new Function('require', 'exports', compiled)(name => {
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
     if (name.endsWith('/annotationDisplay')) return { readJson, errorMessage }
     if (name.endsWith('/Help')) return {TermHelp:()=>null,HelpHint:()=>null}
@@ -669,6 +674,7 @@ test('deletion and rework preserve user decisions when follow-up operations fail
     }
     const same=(a,b)=>a&&b&&a.length===b.length&&a.every((v,i)=>Object.is(v,b[i]))
     new Function('require','exports',workspaceCode)(name=>{
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
       if(name==='react')return {
         useState(initial){const key=slot++;if(!(key in slots))slots[key]=typeof initial==='function'?initial():initial
@@ -777,6 +783,7 @@ test('deletion and rework preserve user decisions when follow-up operations fail
       expression:'The visible red vehicle in the left-side view.',status:'calibration_hold',legacy_rules:true,
       target:{category:'vehicle',context:'same-context',object_id:'native-object',timestamp:123},manual_review:null}]
     new Function('require','exports',workspaceCode)(name=>{
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
       if (name==='react') return {useEffect(){},useMemo:fn=>fn(),useState(initial){
         const key=slot++
@@ -953,6 +960,7 @@ test('deletion and rework preserve user decisions when follow-up operations fail
       taskGoalReached:outcome==='goal_reached', decision:outcome==='already_saved'?feedback:null, localizationCorrect:false, busy:false, repairMode:true,
       onBusy(value) { props.busy=value }, onReviewed(value) { props.decision=value }, onOpenRetry(id) { opened=id }, onRetry(value) { receipt=value } }
     new Function('require','exports',reviewCode)(name => {
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
       if (name==='react') return {
         useState(initial) { const index=slotIndex++;if (!(index in states)) states[index]=initial;return [states[index],value=>{states[index]=value}] },
@@ -1011,6 +1019,7 @@ test('deletion and rework preserve user decisions when follow-up operations fail
       automaticPassed:false,localizationCorrect:false,busy:false,onBusy(value){props.busy=value},
       onReviewed(value){reviewed=value},onOpenRetry(){}}
     new Function('require','exports',reviewCode)(name=>{
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
       if(name==='react')return {useState(initial){const i=slot++;if(!(i in states))states[i]=initial;return [states[i],v=>states[i]=v]},useRef(){return {current:null}},useEffect(){}}
       if(name.endsWith('/annotationDisplay'))return {readJson,errorMessage,manualReviewLabels:{accepted:'审核通过'}}
@@ -1133,6 +1142,7 @@ test('sample discard is available outside localization and protects the displaye
       }
       const same=(a,b)=>a&&b&&a.length===b.length&&a.every((v,i)=>Object.is(v,b[i]))
       new Function('require','exports',compiled)(name=>{
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
         if(name==='react')return {
           useState(initial){const i=index++;if(!(i in slots))slots[i]=typeof initial==='function'?initial():initial;return [slots[i],v=>{slots[i]=typeof v==='function'?v(slots[i]):v}]},
@@ -1174,7 +1184,10 @@ test('sample discard is available outside localization and protects the displaye
       assert.equal(href,sampleUrl(job.job_id,145))
       const saved=JSON.parse(storage.get(resultViewState.resultViewKey))
       assert.deepEqual([saved.ordinal,saved.filter,saved.page,saved.listScroll,saved.pageScroll],[145,'failed',1,365,420])
+      const listReads=()=>requests.filter(r=>r.url==='/api/batches'||r.url.endsWith('/samples')||r.url.includes('/scene?')).length
+      const beforeReturn=listReads()
       ui.close();ui=mount(href);nodes=await ui.settle()
+      assert.equal(listReads(),beforeReturn)
       assert.equal(nodes.find(n=>n.props?.['aria-label']==='样本状态筛选').props.value,'failed')
       assert.ok(nodes.find(n=>n.type==='button'&&n.props['aria-current']==='true'&&flatten(n.props.children).some(c=>c.type==='strong'&&c.props.children?.includes(145))))
       assert.equal(nodes.find(n=>n.type==='ol'&&n.props.onScroll).props.start,31)
@@ -1242,6 +1255,7 @@ test('sample discard is available outside localization and protects the displaye
     const states=[mode==='review',[job],job.job_id,true,list,12,null,'',null,false]
     let index=0
     new Function('require','exports',compiled)(name => {
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
       if (name==='react') return {
         useState(initial) { const slot=index++;if (!(slot in states)) states[slot]=initial;return [states[slot],value=>{states[slot]=typeof value==='function'?value(states[slot]):value}] },
@@ -1351,6 +1365,7 @@ test('sample discard is available outside localization and protects the displaye
   // A pre-save poll may return after the POST finishes and before React's
   // effect cleanup. It must never undo the saved decision or its counters.
   for(const outcome of ['success','error']){
+    workspaceReads.invalidateWorkspaceReads()
     const saved={fetch:globalThis.fetch,window:globalThis.window,document:globalThis.document,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout}
     const timers=new Map(),listeners=new Map(),effects=[],pending=[],component={},requests=[]
     let index=0,serial=0,resolveList,resolveApproval,tree
@@ -1369,6 +1384,7 @@ test('sample discard is available outside localization and protects the displaye
     globalThis.clearTimeout=id=>timers.delete(id)
     const same=(a,b)=>a&&b&&a.length===b.length&&a.every((v,i)=>Object.is(v,b[i]))
     new Function('require','exports',compiled)(name=>{
+    if (name.endsWith('/workspaceReads')) return workspaceReads
     if (name.endsWith('/locale.ts')) return localeMock
       if(name==='react')return {
         useState(initial){const i=index++;if(!(i in states))states[i]=typeof initial==='function'?initial():initial;return [states[i],v=>{states[i]=typeof v==='function'?v(states[i]):v}]},
@@ -1422,6 +1438,29 @@ test('sample discard is available outside localization and protects the displaye
       Object.assign(globalThis,saved)
     }
   }
+})
+
+test('navigation shares pending reads and late responses cannot refill an invalidated cache', async () => {
+  const original = globalThis.fetch
+  const reads = []
+  const url = '/api/research/studies?compact=true'
+  globalThis.fetch = async (_url, options) => options.method === 'POST'
+    ? new Response('{}')
+    : new Promise(resolve => reads.push(value => resolve(new Response(JSON.stringify(value)))))
+  try {
+    const first = workspaceReads.readWorkspaceJson(url, 5000)
+    const returning = workspaceReads.readWorkspaceJson(url, 5000)
+    assert.equal(reads.length, 1)
+    await workspaceReads.workspaceMutation('/api/research/studies', { method: 'POST' })
+    const updated = workspaceReads.readWorkspaceJson(url, 5000)
+    assert.equal(reads.length, 2)
+    reads[1]({ studies: ['new'] })
+    await updated
+    reads[0]({ studies: [] })
+    await Promise.all([first, returning])
+    assert.deepEqual(await workspaceReads.readWorkspaceJson(url, 5000), { studies: ['new'] })
+    assert.equal(reads.length, 2)
+  } finally { globalThis.fetch = original }
 })
 
 test('polling bounds stalled bodies, releases timers and propagates cancellation', async () => {

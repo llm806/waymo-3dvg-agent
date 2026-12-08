@@ -23,8 +23,8 @@ from app.quality.paper_study import StudySpec,Judgment,reviewed_selection,study_
 
 
 @router.get('/studies')
-def studies(request: Request):
-    return {'studies':request.app.state.paper_studies.list(request.app.state.batches)}
+def studies(request: Request, compact: bool = False):
+    return {'studies':request.app.state.paper_studies.list(request.app.state.batches, compact=compact)}
 
 
 @router.post('/studies',status_code=201)
