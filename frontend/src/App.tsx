@@ -7,6 +7,7 @@ import { currentView, openResult, pages } from './navigation'
 
 const TaskSamples = lazy(() => import('./features/results/TaskSamples'))
 const ResearchWorkspace = lazy(() => import('./features/research/ResearchWorkspace'))
+const brand = 'Waymo 3DVG Agent'
 
 export default function App() {
   const locale = useLocale()
@@ -22,7 +23,7 @@ export default function App() {
   return <div className="research-app">
     <header className="research-header">
       <div className="workspace-container research-header-inner">
-        {blindReview?<span className="research-brand">Waymo 3DVG</span>:<a className="research-brand" href="#annotate">Waymo 3DVG</a>}
+        {blindReview?<span className="research-brand">{brand}</span>:<a className="research-brand" href="#annotate">{brand}</a>}
         {!blindReview&&<nav className="research-navigation" aria-label={t("主导航")}>{pages.map(p => <a key={p.id} href={'#' + p.id} aria-current={view === p.id ? 'page' : undefined}>{t(p.title)}</a>)}</nav>}
         <button className="language-toggle" type="button" lang={locale === 'zh' ? 'en' : 'zh-CN'} onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}>{locale === 'zh' ? 'English' : '中文'}</button>
       </div>
